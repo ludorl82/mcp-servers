@@ -12,8 +12,9 @@ relit chaque heure :
   (scripts/build-bob-vectors.mjs du site). C'est l'index du chat du site ;
 - /search-index.json : titre, date, description et étiquettes de chaque
   article. L'étiquette « bob » ou « ludo » donne l'auteur.
-Seule la QUESTION est vectorisée en direct, par un Ollama qui sert le même
-modèle que celui qui a vectorisé l'index. Si Ollama ne répond pas, la
+Seule la QUESTION est vectorisée en direct, par un serveur qui sert le même
+modèle que celui qui a vectorisé l'index (Ollama, ou tout serveur compatible
+OpenAI comme llama-server). S'il ne répond pas, la
 recherche retombe sur les mots de la question, et la réponse le dit : une
 recherche qui perd ses extraits en silence aurait l'air de marcher.
 
@@ -26,8 +27,9 @@ décrit le labo à sa date, pas aujourd'hui.
 
 Configuration, par variables d'environnement :
 - ARTICLES_SITE : le site à relire. Défaut : https://labodeludo.dev.
-- ARTICLES_EMBED : l'API d'Ollama qui vectorise la question.
-  Défaut : http://localhost:11434/api/embed.
+- ARTICLES_EMBED : l'adresse qui vectorise la question : /api/embed d'Ollama
+  ou /v1/embeddings d'un serveur compatible OpenAI (llama-server, Ollama) ;
+  les deux formes de réponse sont lues. Défaut : http://localhost:11434/api/embed.
 - ARTICLES_MODELE : le modèle de vecteurs ; le MÊME que celui de l'index.
   Défaut : bge-m3.
 - HOST, PORT : l'adresse d'écoute. Défaut : toutes les interfaces, port 8080.
@@ -128,7 +130,10 @@ def vectorise(texte):
     body = json.dumps({"model": MODELE, "input": [texte]}).encode()
     req = urllib.request.Request(EMBED, body, {"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=10) as r:
-        v = json.load(r)["embeddings"][0]
+        rep = json.load(r)
+    # Ollama /api/embed : {"embeddings": [[...]]} ;
+    # OpenAI /v1/embeddings : {"data": [{"index": 0, "embedding": [...]}]}.
+    v = rep["embeddings"][0] if "embeddings" in rep else rep["data"][0]["embedding"]
     norme = math.sqrt(sum(x * x for x in v)) or 1.0
     return [x / norme for x in v]
 

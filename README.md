@@ -10,7 +10,7 @@ construire.
 |---|---|---|
 | [`hockey/`](hockey/server.py) | Les sept équipes canadiennes de la LNH : horaire, pointage en direct avec les marqueurs, résultats, classement, statistiques des joueurs | API publique de la LNH, sans clé |
 | [`meteo/`](meteo/server.py) | Météo actuelle, prévisions, heure par heure ; alertes et Cote air santé au Canada | [Open-Meteo](https://open-meteo.com) (CC BY 4.0), Environnement et Changement climatique Canada (Licence du gouvernement ouvert – Canada) |
-| [`articles/`](articles/server.py) | Chercher par le sens dans les articles de labodeludo.dev, en lire un, lister les derniers | Le site lui-même, et un [Ollama](https://ollama.com) pour vectoriser la question |
+| [`articles/`](articles/server.py) | Chercher par le sens dans les articles de labodeludo.dev, en lire un, lister les derniers | Le site lui-même, et un [Ollama](https://ollama.com) ou un serveur compatible OpenAI (llama-server) pour vectoriser la question |
 | [`web/`](web/server.py) | Lire une page web en direct : son texte, et surtout où elle mène (chaque redirection, l'adresse finale, l'avertissement quand on change de site) | La page demandée. **Un proxy : à garder privé**, voir plus bas |
 
 Les réponses sont en français, en **phrases courtes prêtes à lire à voix
@@ -131,10 +131,10 @@ Tout passe par des variables d'environnement ; aucune n'est obligatoire.
 | `METEO_LIEU` | meteo | Lieu par défaut, géocodé par Open-Meteo. **Jamais répété dans les réponses** : il peut rester privé | aucun : chaque appel nomme un lieu |
 | `METEO_NOM` | meteo | Comment dire le lieu par défaut | « la maison » |
 | `ARTICLES_SITE` | articles | Le site à relire | `https://labodeludo.dev` |
-| `ARTICLES_EMBED` | articles | L'API `/api/embed` d'Ollama | `http://localhost:11434/api/embed` |
+| `ARTICLES_EMBED` | articles | L'adresse qui vectorise la question : `/api/embed` d'Ollama ou `/v1/embeddings` d'un serveur compatible OpenAI (llama-server, Ollama) | `http://localhost:11434/api/embed` |
 | `ARTICLES_MODELE` | articles | Le modèle de vecteurs, le même que celui de l'index | `bge-m3` |
 
-Sans Ollama, `articles` cherche par les mots et le dit dans sa réponse.
+Sans serveur de vecteurs, `articles` cherche par les mots et le dit dans sa réponse.
 Il lit deux fichiers que le site publie, `/bob-vectors.json` et
 `/search-index.json` ; un autre site peut s'en servir s'il publie le même
 format (voir l'en-tête de [`articles/server.py`](articles/server.py)).
