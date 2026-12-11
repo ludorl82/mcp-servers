@@ -27,7 +27,8 @@ spec:
               value: "8080"
             - name: PYTHONUNBUFFERED
               value: "1"
-            # ARTICLES_EMBED : l'Ollama qui vectorise la question. À ajouter par un
+            # ARTICLES_EMBED : le serveur qui vectorise la question (/api/embed d'Ollama ou
+            # /v1/embeddings compatible OpenAI). À ajouter par un
             # patch ; sans lui, la recherche se fait par les mots seulement.
           ports:
             - containerPort: 8080
