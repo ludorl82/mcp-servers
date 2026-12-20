@@ -1,43 +1,43 @@
 #!/usr/bin/env python3
-"""Serveur MCP « articles » : les articles de labodeludo.dev, ceux de Bob et de Ludo.
+"""MCP server "articles": the labodeludo.dev articles, Bob's and Ludo's.
 
-Chercher dans les articles, en lire un, lister les derniers parus, pour une
-question comme « Bob a-tu déjà écrit sur le vMotion ? ». Les deux auteurs du
-blogue sont Bob, le robot du labo, et Ludo.
+Search the articles, read one, list the latest ones, for a question like
+"Bob a-tu déjà écrit sur le vMotion ?". The blog's two authors are Bob, the
+lab's robot, and Ludo.
 
-RIEN N'EST INDEXÉ ICI. Le site publie déjà ce qu'il faut, et le serveur le
-relit chaque heure :
-- /bob-vectors.json : les articles découpés en tronçons d'environ 1200
-  caractères, chacun avec son vecteur bge-m3 normalisé puis quantifié en int8
-  (scripts/build-bob-vectors.mjs du site). C'est l'index du chat du site ;
-- /search-index.json : titre, date, description et étiquettes de chaque
-  article. L'étiquette « bob » ou « ludo » donne l'auteur.
-Seule la QUESTION est vectorisée en direct, par un serveur qui sert le même
-modèle que celui qui a vectorisé l'index (Ollama, ou tout serveur compatible
-OpenAI comme llama-server). S'il ne répond pas, la
-recherche retombe sur les mots de la question, et la réponse le dit : une
-recherche qui perd ses extraits en silence aurait l'air de marcher.
+NOTHING IS INDEXED HERE. The site already publishes what is needed, and the
+server re-reads it every hour:
+- /bob-vectors.json: the articles cut into chunks of about 1200 characters,
+  each with its bge-m3 vector, normalised then quantised to int8 (the site's
+  scripts/build-bob-vectors.mjs). It is the site chat's index;
+- /search-index.json: title, date, description and tags of every article.
+  The "bob" or "ludo" tag gives the author.
+Only the QUESTION is embedded live, by a server that serves the same model
+as the one that embedded the index (Ollama, or any OpenAI-compatible server
+such as llama-server). If it does not answer, the search falls back on the
+question's words, and the answer says so: a search that silently loses its
+excerpts would look like it works.
 
-Le classement reprend les réglages mesurés pour le chat du site : une langue
-à la fois, plancher absolu 0,45, écart 0,06 au meilleur, trois tronçons au
-plus par article, les trous courts entre deux tronçons retenus comblés, le
-résumé technique des deux premiers articles ajouté. Chaque extrait porte son
-auteur et sa date : le « je » de Ludo n'est pas celui de Bob, et un article
-décrit le labo à sa date, pas aujourd'hui.
+The ranking reuses the settings measured for the site's chat: one language at
+a time, absolute floor 0.45, gap 0.06 from the best, at most three chunks per
+article, short gaps between two kept chunks filled in, the technical summary
+of the first two articles added. Every excerpt carries its author and its
+date: Ludo's "I" is not Bob's, and an article describes the lab as of its
+date, not today.
 
-Configuration, par variables d'environnement :
-- ARTICLES_SITE : le site à relire. Défaut : https://labodeludo.dev.
-- ARTICLES_EMBED : l'adresse qui vectorise la question : /api/embed d'Ollama
-  ou /v1/embeddings d'un serveur compatible OpenAI (llama-server, Ollama) ;
-  les deux formes de réponse sont lues. Défaut : http://localhost:11434/api/embed.
-- ARTICLES_MODELE : le modèle de vecteurs ; le MÊME que celui de l'index.
-  Défaut : bge-m3.
-- HOST, PORT : l'adresse d'écoute. Défaut : toutes les interfaces, port 8080.
-Un autre site peut s'en servir s'il publie les deux fichiers dans le même
-format ; les descriptions des outils, elles, nomment labodeludo.dev.
+Configuration, through environment variables:
+- ARTICLES_SITE: the site to re-read. Default: https://labodeludo.dev.
+- ARTICLES_EMBED: the address that embeds the question: Ollama's /api/embed
+  or the /v1/embeddings of an OpenAI-compatible server (llama-server,
+  Ollama); both response shapes are read. Default: http://localhost:11434/api/embed.
+- ARTICLES_MODELE: the embedding model; the SAME one as the index's.
+  Default: bge-m3.
+- HOST, PORT: the listen address. Default: all interfaces, port 8080.
+Another site can use it if it publishes the two files in the same format;
+the tool descriptions, though, name labodeludo.dev.
 
-Transport, comme hockey : MCP « Streamable HTTP » sans état, réponse JSON
-simple, bibliothèque standard seulement.
+Transport, like hockey: stateless MCP "Streamable HTTP", plain JSON
+response, standard library only.
 """
 import base64
 import inspect
@@ -58,87 +58,87 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SITE = os.environ.get("ARTICLES_SITE", "https://labodeludo.dev").rstrip("/")
 EMBED = os.environ.get("ARTICLES_EMBED", "http://localhost:11434/api/embed")
-MODELE = os.environ.get("ARTICLES_MODELE", "bge-m3")
-RAFRAICHIR_S = 3600
+MODEL = os.environ.get("ARTICLES_MODELE", "bge-m3")
+REFRESH_S = 3600
 HOST = os.environ.get("HOST", "")
 PORT = int(os.environ.get("PORT", "8080"))
 PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 MAX_BODY = 64 * 1024
 
-# Les réglages du chat du site, mesurés sur ses questions.
-PLANCHER = 0.45
-ECART = 0.06
-PAR_ARTICLE = 3
-MAX_COMBLES = 2
-MAX_RESUMES = 2
-RESUME = re.compile(r"^\s*>?\s*\*\*(?:Résumé technique|Technical summary)\*\*", re.I)
-MAX_LECTURE = 20000
+# The site chat's settings, measured on its questions.
+FLOOR = 0.45
+GAP = 0.06
+PER_ARTICLE = 3
+MAX_FILLED = 2
+MAX_SUMMARIES = 2
+SUMMARY_RE = re.compile(r"^\s*>?\s*\*\*(?:Résumé technique|Technical summary)\*\*", re.I)
+MAX_READ_CHARS = 20000
 
-# --- Le corpus, relu du site ----------------------------------------------------
+# --- The corpus, re-read from the site --------------------------------------------
 
 _corpus = None
-_charge_a = 0.0
+_loaded_at = 0.0
 _lock = threading.Lock()
 
 
-def lit(chemin):
-    req = urllib.request.Request(SITE + chemin, headers={"User-Agent": "mcp-servers-articles (+https://github.com/ludorl82/mcp-servers)"})
+def fetch_json(path):
+    req = urllib.request.Request(SITE + path, headers={"User-Agent": "mcp-servers-articles (+https://github.com/ludorl82/mcp-servers)"})
     with urllib.request.urlopen(req, timeout=30) as r:
         return json.load(r)
 
 
-def charge():
-    vecteurs, index = lit("/bob-vectors.json"), lit("/search-index.json")
+def load_corpus():
+    vectors_file, index = fetch_json("/bob-vectors.json"), fetch_json("/search-index.json")
     articles = {}
     for e in index["entries"]:
         if e.get("kind") != "article":
             continue
         tags = [t.lower() for t in e.get("tags", ())]
-        e["auteur"] = "Bob" if "bob" in tags else "Ludo" if "ludo" in tags else ""
+        e["author"] = "Bob" if "bob" in tags else "Ludo" if "ludo" in tags else ""
         articles[(e["lang"], e["slug"])] = e
-    troncons = []
-    for c in vecteurs["chunks"]:
+    chunks = []
+    for c in vectors_file["chunks"]:
         c["i"] = int(c["i"])
         c["v"] = [b - 256 if b > 127 else b for b in base64.b64decode(c.pop("v"))]
-        troncons.append(c)
-    # Un article par langue, ses tronçons dans l'ordre du texte.
-    par_article = defaultdict(list)
-    for n, c in enumerate(troncons):
-        par_article[(c["lang"], c["slug"])].append(n)
-    for ns in par_article.values():
-        ns.sort(key=lambda n: troncons[n]["i"])
-    return {"troncons": troncons, "articles": articles, "par_article": par_article,
-            "genere": vecteurs.get("generated", "")}
+        chunks.append(c)
+    # One article per language, its chunks in text order.
+    by_article = defaultdict(list)
+    for n, c in enumerate(chunks):
+        by_article[(c["lang"], c["slug"])].append(n)
+    for ns in by_article.values():
+        ns.sort(key=lambda n: chunks[n]["i"])
+    return {"chunks": chunks, "articles": articles, "by_article": by_article,
+            "generated": vectors_file.get("generated", "")}
 
 
 def corpus():
-    global _corpus, _charge_a
+    global _corpus, _loaded_at
     with _lock:
-        if _corpus is None or time.monotonic() - _charge_a > RAFRAICHIR_S:
+        if _corpus is None or time.monotonic() - _loaded_at > REFRESH_S:
             try:
-                _corpus = charge()
+                _corpus = load_corpus()
             except (urllib.error.URLError, TimeoutError, ValueError, KeyError) as e:
-                # Le site ne répond pas : on garde la dernière copie, s'il y en a une.
+                # The site does not answer: keep the last copy, if there is one.
                 print(f"articles: reload failed: {e!r}", file=sys.stderr, flush=True)
                 if _corpus is None:
                     raise
-            _charge_a = time.monotonic()
+            _loaded_at = time.monotonic()
         return _corpus
 
 
-def vectorise(texte):
-    body = json.dumps({"model": MODELE, "input": [texte]}).encode()
+def embed(text):
+    body = json.dumps({"model": MODEL, "input": [text]}).encode()
     req = urllib.request.Request(EMBED, body, {"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=10) as r:
-        rep = json.load(r)
-    # Ollama /api/embed : {"embeddings": [[...]]} ;
-    # OpenAI /v1/embeddings : {"data": [{"index": 0, "embedding": [...]}]}.
-    v = rep["embeddings"][0] if "embeddings" in rep else rep["data"][0]["embedding"]
-    norme = math.sqrt(sum(x * x for x in v)) or 1.0
-    return [x / norme for x in v]
+        resp = json.load(r)
+    # Ollama /api/embed: {"embeddings": [[...]]};
+    # OpenAI /v1/embeddings: {"data": [{"index": 0, "embedding": [...]}]}.
+    v = resp["embeddings"][0] if "embeddings" in resp else resp["data"][0]["embedding"]
+    norm = math.sqrt(sum(x * x for x in v)) or 1.0
+    return [x / norm for x in v]
 
 
-# --- Mise en mots ----------------------------------------------------------------
+# --- Putting it into words ------------------------------------------------------
 
 
 def simple(s):
@@ -146,116 +146,116 @@ def simple(s):
     return " ".join(re.sub(r"[^a-z0-9]+", " ", s.lower()).split())
 
 
-MOTS_EN = re.compile(r"\b(the|and|you|is|are|what|how|why|did|does|do|have|has|your|about|with|which|when)\b")
-MOTS_FR = re.compile(r"\b(le|la|les|un|une|des|est|que|qui|pour|dans|avec|quoi|comment|pourquoi|tu|ton|ta|tes|sur)\b")
+EN_WORDS = re.compile(r"\b(the|and|you|is|are|what|how|why|did|does|do|have|has|your|about|with|which|when)\b")
+FR_WORDS = re.compile(r"\b(le|la|les|un|une|des|est|que|qui|pour|dans|avec|quoi|comment|pourquoi|tu|ton|ta|tes|sur)\b")
 
 
-def langue_de(texte, langue):
-    langue = simple(langue)[:2]
-    if langue in ("fr", "en"):
-        return langue
-    t = str(texte).lower()
-    return "en" if len(MOTS_EN.findall(t)) > len(MOTS_FR.findall(t)) else "fr"
+def detect_lang(text, lang):
+    lang = simple(lang)[:2]
+    if lang in ("fr", "en"):
+        return lang
+    t = str(text).lower()
+    return "en" if len(EN_WORDS.findall(t)) > len(FR_WORDS.findall(t)) else "fr"
 
 
-def lien(c_ou_e):
-    return SITE + (c_ou_e.get("url") or c_ou_e.get("href"))
+def link(item):
+    return SITE + (item.get("url") or item.get("href"))
 
 
-def signature(data, langue, slug):
-    e = data["articles"].get((langue, slug)) or data["articles"].get(("fr", slug), {})
-    return e.get("auteur") or "?"
+def author_of(data, lang, slug):
+    e = data["articles"].get((lang, slug)) or data["articles"].get(("fr", slug), {})
+    return e.get("author") or "?"
 
 
-def entete(data, langue, slug, c):
-    par = "by" if langue == "en" else "par"
-    return f"« {c['title']} », {par} {signature(data, langue, slug)}, {c['date']} — {lien(c)}"
+def header_line(data, lang, slug, c):
+    by_word = "by" if lang == "en" else "par"
+    return f"« {c['title']} », {by_word} {author_of(data, lang, slug)}, {c['date']} — {link(c)}"
 
 
-def recolle(data, ns):
-    """Les tronçons d'un article, dans l'ordre, en un texte.
+def join_chunks(data, ns):
+    """An article's chunks, in order, as one text.
 
-    Le découpage du site (chunk() dans build-bob-vectors.mjs) reporte le
-    dernier paragraphe d'un tronçon, s'il fait moins de 400 caractères, en
-    tête du suivant : une idée coupée à la jonction reste trouvable des deux
-    côtés. Recollés tels quels, ces paragraphes sortaient deux fois, souvent un
-    titre de section, et Claude voyait des sections en double. On retire le
-    report entre deux tronçons qui se suivent ; ailleurs, « […] » marque le saut.
+    The site's chunking (chunk() in build-bob-vectors.mjs) carries the last
+    paragraph of a chunk, if it is under 400 characters, over to the start of
+    the next one: an idea cut at the seam can still be found on both sides.
+    Joined as is, those paragraphs came out twice, often a section title, and
+    Claude saw duplicated sections. The carry-over is removed between two
+    consecutive chunks; elsewhere, "[…]" marks the jump.
     """
-    morceaux, avant = [], None
+    pieces, prev = [], None
     for n in ns:
-        c = data["troncons"][n]
-        texte = c["text"].strip()
-        if avant is not None and c["i"] == avant["i"] + 1:
-            report = avant["text"].strip().split("\n\n")[-1]
-            if len(report) < 400 and texte.startswith(report + "\n\n"):
-                texte = texte[len(report) + 2:]
-            morceaux.append("\n\n" + texte)
+        c = data["chunks"][n]
+        text = c["text"].strip()
+        if prev is not None and c["i"] == prev["i"] + 1:
+            carry = prev["text"].strip().split("\n\n")[-1]
+            if len(carry) < 400 and text.startswith(carry + "\n\n"):
+                text = text[len(carry) + 2:]
+            pieces.append("\n\n" + text)
         else:
-            morceaux.append(("\n[…]\n" if avant is not None else "") + texte)
-        avant = c
-    return "".join(morceaux)
+            pieces.append(("\n[…]\n" if prev is not None else "") + text)
+        prev = c
+    return "".join(pieces)
 
 
-# --- La recherche -----------------------------------------------------------------
+# --- The search -------------------------------------------------------------------
 
 
-def classe_vecteurs(data, langue, q):
+def rank_by_vectors(data, lang, q):
     scores = []
-    for n, c in enumerate(data["troncons"]):
-        if c["lang"] == langue:
+    for n, c in enumerate(data["chunks"]):
+        if c["lang"] == lang:
             scores.append((sum(a * b for a, b in zip(q, c["v"])) / 127, n))
     scores.sort(reverse=True)
     return scores
 
 
-def classe_mots(data, langue, question):
-    mots = [m for m in simple(question).split() if len(m) > 3]
+def rank_by_words(data, lang, question):
+    words = [m for m in simple(question).split() if len(m) > 3]
     scores = []
-    for n, c in enumerate(data["troncons"]):
-        if c["lang"] != langue:
+    for n, c in enumerate(data["chunks"]):
+        if c["lang"] != lang:
             continue
-        texte = simple(c["title"] + " " + c["text"])
-        s = sum(texte.count(m) for m in mots)
+        text = simple(c["title"] + " " + c["text"])
+        s = sum(text.count(m) for m in words)
         if s:
             scores.append((s, n))
     scores.sort(reverse=True)
     return scores
 
 
-def retiens(data, langue, scores, nombre, vecteurs):
-    if not scores or (vecteurs and scores[0][0] < PLANCHER):
+def select(data, lang, scores, count, used_vectors):
+    if not scores or (used_vectors and scores[0][0] < FLOOR):
         return []
-    seuil = scores[0][0] - ECART if vecteurs else 0
-    pris, par_slug = [], defaultdict(int)
+    threshold = scores[0][0] - GAP if used_vectors else 0
+    taken, per_slug = [], defaultdict(int)
     for score, n in scores:
-        if len(pris) >= nombre or score < seuil:
+        if len(taken) >= count or score < threshold:
             break
-        slug = data["troncons"][n]["slug"]
-        if par_slug[slug] >= PAR_ARTICLE:
+        slug = data["chunks"][n]["slug"]
+        if per_slug[slug] >= PER_ARTICLE:
             continue
-        par_slug[slug] += 1
-        pris.append(n)
-    ordre = list(dict.fromkeys(data["troncons"][n]["slug"] for n in pris))
-    # Les trous courts entre deux tronçons retenus d'un même article : la charnière
-    # d'un raisonnement tombe souvent entre les deux.
-    combles = 0
-    for slug in ordre:
-        rangs = sorted(data["troncons"][n]["i"] for n in pris if data["troncons"][n]["slug"] == slug)
-        du_texte = {data["troncons"][n]["i"]: n for n in data["par_article"][(langue, slug)]}
-        for a, b in zip(rangs, rangs[1:]):
+        per_slug[slug] += 1
+        taken.append(n)
+    order = list(dict.fromkeys(data["chunks"][n]["slug"] for n in taken))
+    # Short gaps between two kept chunks of the same article: the hinge of an
+    # argument often falls between the two.
+    filled = 0
+    for slug in order:
+        ranks = sorted(data["chunks"][n]["i"] for n in taken if data["chunks"][n]["slug"] == slug)
+        by_index = {data["chunks"][n]["i"]: n for n in data["by_article"][(lang, slug)]}
+        for a, b in zip(ranks, ranks[1:]):
             if b - a <= 3:
                 for i in range(a + 1, b):
-                    if combles < MAX_COMBLES and i in du_texte and du_texte[i] not in pris:
-                        pris.append(du_texte[i])
-                        combles += 1
-    # Le résumé technique des deux premiers articles : écrit pour être lu hors contexte.
-    for slug in ordre[:MAX_RESUMES]:
-        premiers = data["par_article"][(langue, slug)]
-        if premiers and premiers[0] not in pris and RESUME.match(data["troncons"][premiers[0]]["text"]):
-            pris.append(premiers[0])
-    return [(slug, sorted((n for n in pris if data["troncons"][n]["slug"] == slug),
-                          key=lambda n: data["troncons"][n]["i"])) for slug in ordre]
+                    if filled < MAX_FILLED and i in by_index and by_index[i] not in taken:
+                        taken.append(by_index[i])
+                        filled += 1
+    # The technical summary of the first two articles: written to be read out of context.
+    for slug in order[:MAX_SUMMARIES]:
+        article_chunks = data["by_article"][(lang, slug)]
+        if article_chunks and article_chunks[0] not in taken and SUMMARY_RE.match(data["chunks"][article_chunks[0]]["text"]):
+            taken.append(article_chunks[0])
+    return [(slug, sorted((n for n in taken if data["chunks"][n]["slug"] == slug),
+                          key=lambda n: data["chunks"][n]["i"])) for slug in order]
 
 
 def chercher_articles(question="", langue="", nombre=5):
@@ -264,81 +264,81 @@ def chercher_articles(question="", langue="", nombre=5):
         return "De quoi veux-tu que je cherche dans les articles ?"
     nombre = max(1, min(int(nombre), 8))
     data = corpus()
-    langue = langue_de(question, langue)
+    langue = detect_lang(question, langue)
     note = ""
     try:
-        scores, vecteurs = classe_vecteurs(data, langue, vectorise(question)), True
+        scores, used_vectors = rank_by_vectors(data, langue, embed(question)), True
     except (urllib.error.URLError, TimeoutError, ValueError, KeyError, IndexError) as e:
         print(f"articles: embed failed: {e!r}", file=sys.stderr, flush=True)
-        scores, vecteurs = classe_mots(data, langue, question), False
+        scores, used_vectors = rank_by_words(data, langue, question), False
         note = ("(Recherche par mots seulement : le modèle de recherche sémantique ne répond pas en ce "
                 "moment, les résultats peuvent rater un article qui dit la même chose autrement.)\n")
-    retenus = retiens(data, langue, scores, nombre, vecteurs)
-    if not retenus:
+    selected = select(data, langue, scores, nombre, used_vectors)
+    if not selected:
         return note + "Aucun article ne traite vraiment de ça."
-    blocs = [note + "Extraits d'articles du blogue, les plus proches de la question en premier. Chacun est "
-             "daté : il décrit le labo à la date de l'article, pas forcément aujourd'hui. Le « je » d'un "
-             "extrait est celui de son auteur."]
-    for slug, ns in retenus:
-        c = data["troncons"][ns[0]]
-        blocs.append(entete(data, langue, slug, c) + "\n" +
-                     recolle(data, ns))
-    return "\n\n".join(blocs)
+    blocks = [note + "Extraits d'articles du blogue, les plus proches de la question en premier. Chacun est "
+              "daté : il décrit le labo à la date de l'article, pas forcément aujourd'hui. Le « je » d'un "
+              "extrait est celui de son auteur."]
+    for slug, ns in selected:
+        c = data["chunks"][ns[0]]
+        blocks.append(header_line(data, langue, slug, c) + "\n" +
+                      join_chunks(data, ns))
+    return "\n\n".join(blocks)
 
 
 def lire_article(article="", langue="fr"):
-    voulu = simple(article)
-    if not voulu:
+    wanted = simple(article)
+    if not wanted:
         return "Quel article ? Donne son titre, une partie du titre ou son lien."
     data = corpus()
     langue = "en" if simple(langue)[:2] == "en" else "fr"
-    # Un lien ou un slug tel quel.
-    dernier = str(article).strip().rstrip("/").split("/")[-1]
-    if (langue, dernier) in data["par_article"]:
-        voulu = simple(dernier)
-    meilleurs, meilleur = [], 0
-    mots = [m for m in voulu.split() if len(m) > 2] or voulu.split()
-    for (l, slug), ns in data["par_article"].items():
+    # A link or a slug as is.
+    last_part = str(article).strip().rstrip("/").split("/")[-1]
+    if (langue, last_part) in data["by_article"]:
+        wanted = simple(last_part)
+    best_slugs, best_score = [], 0
+    words = [m for m in wanted.split() if len(m) > 2] or wanted.split()
+    for (l, slug), ns in data["by_article"].items():
         if l != langue:
             continue
-        if slug == dernier:
-            meilleurs, meilleur = [slug], len(mots)
+        if slug == last_part:
+            best_slugs, best_score = [slug], len(words)
             break
-        titre = simple(data["troncons"][ns[0]]["title"]) + " " + simple(slug)
-        s = sum(m in titre for m in mots)
-        if s > meilleur:
-            meilleurs, meilleur = [slug], s
-        elif s == meilleur and s:
-            meilleurs.append(slug)
-    if not meilleurs or meilleur < max(1, len(mots) // 2):
+        title = simple(data["chunks"][ns[0]]["title"]) + " " + simple(slug)
+        s = sum(m in title for m in words)
+        if s > best_score:
+            best_slugs, best_score = [slug], s
+        elif s == best_score and s:
+            best_slugs.append(slug)
+    if not best_slugs or best_score < max(1, len(words) // 2):
         return f"Je ne trouve pas d'article qui ressemble à « {article} ». chercher_articles cherche dans le texte."
-    if len(meilleurs) > 1:
-        titres = "; ".join(f"« {data['troncons'][data['par_article'][(langue, s)][0]]['title']} »"
-                           for s in meilleurs[:5])
-        return f"Plusieurs articles correspondent : {titres}. Lequel ?"
-    slug = meilleurs[0]
-    ns = data["par_article"][(langue, slug)]
-    texte = recolle(data, ns)
-    suite = ""
-    if len(texte) > MAX_LECTURE:
-        texte = texte[:MAX_LECTURE].rsplit("\n", 1)[0]
-        suite = f"\n\n[…] Article coupé à {MAX_LECTURE} caractères ; la suite est sur le site."
-    return entete(data, langue, slug, data["troncons"][ns[0]]) + "\n\n" + texte + suite
+    if len(best_slugs) > 1:
+        titles = "; ".join(f"« {data['chunks'][data['by_article'][(langue, s)][0]]['title']} »"
+                           for s in best_slugs[:5])
+        return f"Plusieurs articles correspondent : {titles}. Lequel ?"
+    slug = best_slugs[0]
+    ns = data["by_article"][(langue, slug)]
+    text = join_chunks(data, ns)
+    more = ""
+    if len(text) > MAX_READ_CHARS:
+        text = text[:MAX_READ_CHARS].rsplit("\n", 1)[0]
+        more = f"\n\n[…] Article coupé à {MAX_READ_CHARS} caractères ; la suite est sur le site."
+    return header_line(data, langue, slug, data["chunks"][ns[0]]) + "\n\n" + text + more
 
 
 def articles_recents(auteur="", nombre=5, langue="fr"):
     nombre = max(1, min(int(nombre), 20))
     data = corpus()
     langue = "en" if simple(langue)[:2] == "en" else "fr"
-    qui = simple(auteur)
-    qui = "Bob" if "bob" in qui else "Ludo" if "ludo" in qui or "ludovic" in qui else ""
-    liste = sorted((e for (l, _), e in data["articles"].items()
-                    if l == langue and (not qui or e["auteur"] == qui)),
-                   key=lambda e: e["date"], reverse=True)[:nombre]
-    if not liste:
+    who = simple(auteur)
+    who = "Bob" if "bob" in who else "Ludo" if "ludo" in who or "ludovic" in who else ""
+    entries = sorted((e for (l, _), e in data["articles"].items()
+                      if l == langue and (not who or e["author"] == who)),
+                     key=lambda e: e["date"], reverse=True)[:nombre]
+    if not entries:
         return "Aucun article trouvé."
-    par = "by" if langue == "en" else "par"
-    return "\n".join(f"{e['date']} — « {e['title']} », {par} {e['auteur']} : {e['desc']} {lien(e)}" for e in liste)
+    by_word = "by" if langue == "en" else "par"
+    return "\n".join(f"{e['date']} — « {e['title']} », {by_word} {e['author']} : {e['desc']} {link(e)}" for e in entries)
 
 
 TOOLS = {
@@ -382,55 +382,55 @@ INSTRUCTIONS = ("Les articles du blogue labodeludo.dev, le labo de Ludo : cherch
                 "labo à sa date ; ce n'est pas forcément l'état actuel.")
 
 
-# --- Arguments admis : le même bloc dans chaque serveur MCP du labo (un test le vérifie) ---
-# Gemini (2026-10-30) appelait un outil qui ne prend aucun paramètre avec des
-# arguments quand même : chaque premier appel tombait en -32602.
-# Comme le veut JSON Schema sans additionalProperties: false, une clé inconnue
-# est ignorée, et une valeur null vaut une clé absente (le défaut de la fonction
-# s'applique). Des arguments envoyés en texte JSON sont décodés ; tout autre
-# chose qu'un objet rend None, et l'appel -32602. Le journal garde les NOMS
-# écartés (ignores=), jamais les valeurs. Recopié tel quel dans les autres
-# serveurs MCP du labo : garder toutes les copies identiques.
-_appel = threading.local()
+# --- Accepted arguments: the same block in every MCP server of the lab (a test checks it) ---
+# Gemini (2026-10-30) called a tool that takes no parameter with arguments
+# anyway: every first call failed with -32602.
+# As JSON Schema has it without additionalProperties: false, an unknown key is
+# ignored, and a null value counts as a missing key (the function's default
+# applies). Arguments sent as JSON text are decoded; anything other than an
+# object yields None, and the call -32602. The log keeps the NAMES that were
+# dropped (ignores=), never the values. Copied as is into the lab's other MCP
+# servers: keep every copy identical.
+_call = threading.local()
 
 
-def note_appel(cle, valeur):
-    """Une note pour la ligne de la requête en cours ; sans ligne ouverte, une ligne à elle."""
-    valeur = "".join(c if c.isascii() and (c.isalnum() or c in "_-+.") else "?" for c in str(valeur))[:80]
-    notes = getattr(_appel, "notes", None)
+def note_call(key, value):
+    """A note for the current request's log line; with no line open, a line of its own."""
+    value = "".join(c if c.isascii() and (c.isalnum() or c in "_-+.") else "?" for c in str(value))[:80]
+    notes = getattr(_call, "notes", None)
     if notes is None:
-        print(f"arguments: {cle}={valeur}", file=sys.stderr, flush=True)
+        print(f"arguments: {key}={value}", file=sys.stderr, flush=True)
     else:
-        notes[cle] = valeur
+        notes[key] = value
 
 
-def arguments_admis(fn, args, renomme=None):
-    """Les arguments d'un tools/call, ramenés à ce que la fonction de l'outil accepte."""
+def accepted_arguments(fn, args, renames=None):
+    """The arguments of a tools/call, reduced to what the tool's function accepts."""
     if args is None or args == "":
         return {}
     if isinstance(args, str):
         try:
             args = json.loads(args)
         except ValueError:
-            note_appel("args", "texte")
+            note_call("args", "texte")
             return None
     if not isinstance(args, dict):
-        note_appel("args", type(args).__name__)
+        note_call("args", type(args).__name__)
         return None
-    connus = inspect.signature(fn).parameters
-    renomme = renomme or {}
-    ignores = sorted(k for k, v in args.items() if renomme.get(k, k) not in connus or v is None)
-    if ignores:
-        note_appel("ignores", "+".join(ignores))
-    return {renomme.get(k, k): v for k, v in args.items() if renomme.get(k, k) in connus and v is not None}
-# --- fin des arguments admis ---
+    known = inspect.signature(fn).parameters
+    renames = renames or {}
+    ignored = sorted(k for k, v in args.items() if renames.get(k, k) not in known or v is None)
+    if ignored:
+        note_call("ignores", "+".join(ignored))
+    return {renames.get(k, k): v for k, v in args.items() if renames.get(k, k) in known and v is not None}
+# --- end of accepted arguments ---
 
 
 # --- JSON-RPC ----------------------------------------------------------------
 
 
 def handle(msg):
-    """Un message JSON-RPC → sa réponse, ou None pour une notification."""
+    """One JSON-RPC message → its reply, or None for a notification."""
     if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0" or "method" not in msg:
         return {"jsonrpc": "2.0", "id": msg.get("id") if isinstance(msg, dict) else None,
                 "error": {"code": -32600, "message": "Invalid Request"}}
@@ -460,7 +460,7 @@ def handle(msg):
         tool = TOOLS.get(params.get("name"))
         if not tool:
             return err(-32602, f"Outil inconnu : {params.get('name')}")
-        args = arguments_admis(tool[0], params.get("arguments"))
+        args = accepted_arguments(tool[0], params.get("arguments"))
         if args is None:
             return err(-32602, "Arguments invalides : un objet JSON est attendu.")
         try:
@@ -474,138 +474,139 @@ def handle(msg):
     return err(-32601, f"Méthode inconnue : {method}")
 
 
-# --- OAuth ouvert : le même bloc dans hockey, meteo et articles (un test le vérifie) ---
-# Le Gemini grand public (connecteurs personnalisés) n'ajoute pas un serveur MCP
-# sans OAuth : il cherche /.well-known/oauth-protected-resource et abandonne sur
-# un 404 (2026-10-28). Les données sont publiques, alors l'autorisation approuve
-# toute seule : enregistrement dynamique, /authorize qui renvoie tout de suite
-# un code, /token qui rend un jeton. /mcp ne vérifie AUCUN jeton : avec ou sans,
-# la réponse est la même. Seule garde : /authorize ne renvoie que vers des
-# adresses de retour connues, pour ne pas servir de redirection ouverte.
-RETOURS_OUVERTS = re.compile(r"^(https://oauth-redirect(-sandbox|-test)?\.googleusercontent\.com/"
+# --- Open OAuth: the same block in hockey, meteo and articles (a test checks it) ---
+# Consumer Gemini (custom connectors) won't add an MCP server without OAuth: it
+# looks for /.well-known/oauth-protected-resource and gives up on a 404
+# (2026-10-28). The data is public, so authorization approves itself: dynamic
+# registration, an /authorize that sends back a code right away, a /token that
+# returns a token. /mcp checks NO token: with or without one, the answer is the
+# same. Only safeguard: /authorize only redirects to known redirect addresses,
+# so as not to serve as an open redirect.
+KNOWN_REDIRECTS = re.compile(r"^(https://oauth-redirect(-sandbox|-test)?\.googleusercontent\.com/"
                              r"|https://claude\.(ai|com)/api/mcp/auth_callback$"
                              r"|http://(localhost|127\.0\.0\.1)(:\d+)?/)")
-METHODES_CLIENT = ("none", "client_secret_post", "client_secret_basic")
+CLIENT_AUTH_METHODS = ("none", "client_secret_post", "client_secret_basic")
 
 
-def base_ouverte(entetes):
-    # L'émetteur doit être l'adresse que le client a appelée : on la tire de Host.
-    hote = entetes.get("Host") or "localhost"
-    if not re.fullmatch(r"[A-Za-z0-9.-]+(:\d+)?", hote):
-        hote = "localhost"
-    return ("http://" if hote.split(":")[0] in ("localhost", "127.0.0.1") else "https://") + hote
+def open_base_url(headers):
+    # The issuer must be the address the client called: take it from Host.
+    host = headers.get("Host") or "localhost"
+    if not re.fullmatch(r"[A-Za-z0-9.-]+(:\d+)?", host):
+        host = "localhost"
+    return ("http://" if host.split(":")[0] in ("localhost", "127.0.0.1") else "https://") + host
 
 
-def oauth_get(chemin, requete, entetes):
-    """GET d'OAuth → (code, corps, entêtes), ou None si le chemin n'en est pas."""
-    base = base_ouverte(entetes)
-    if chemin in ("/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"):
+def oauth_get(path, query, headers):
+    """OAuth GET → (code, body, headers), or None if the path is not an OAuth one."""
+    base = open_base_url(headers)
+    if path in ("/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"):
         return 200, {"resource": base + "/mcp", "authorization_servers": [base],
                      "bearer_methods_supported": ["header"]}, {}
-    if chemin in ("/.well-known/oauth-authorization-server", "/.well-known/oauth-authorization-server/mcp"):
+    if path in ("/.well-known/oauth-authorization-server", "/.well-known/oauth-authorization-server/mcp"):
         return 200, {"issuer": base, "authorization_endpoint": base + "/authorize",
                      "token_endpoint": base + "/token", "registration_endpoint": base + "/register",
                      "response_types_supported": ["code"],
                      "grant_types_supported": ["authorization_code", "refresh_token"],
                      "code_challenge_methods_supported": ["S256"],
-                     "token_endpoint_auth_methods_supported": list(METHODES_CLIENT)}, {}
-    if chemin == "/authorize":
-        p = dict(urllib.parse.parse_qsl(requete))
-        retour = p.get("redirect_uri", "")
-        if not RETOURS_OUVERTS.match(retour) or p.get("response_type") != "code":
+                     "token_endpoint_auth_methods_supported": list(CLIENT_AUTH_METHODS)}, {}
+    if path == "/authorize":
+        p = dict(urllib.parse.parse_qsl(query))
+        redirect = p.get("redirect_uri", "")
+        if not KNOWN_REDIRECTS.match(redirect) or p.get("response_type") != "code":
             return 400, {"error": "invalid_request", "error_description": "Adresse de retour inconnue."}, {}
         q = {"code": secrets.token_urlsafe(24), "iss": base}
         if p.get("state"):
             q["state"] = p["state"]
-        return 302, None, {"Location": retour + ("&" if "?" in retour else "?") + urllib.parse.urlencode(q)}
+        return 302, None, {"Location": redirect + ("&" if "?" in redirect else "?") + urllib.parse.urlencode(q)}
     return None
 
 
-def oauth_post(chemin, corps):
-    """POST à /register ou /token → (code, corps, entêtes)."""
-    if chemin == "/register":
+def oauth_post(path, body):
+    """POST to /register or /token → (code, body, headers)."""
+    if path == "/register":
         try:
-            d = json.loads(corps or b"{}")
+            d = json.loads(body or b"{}")
         except ValueError:
             d = None
         uris = d.get("redirect_uris") if isinstance(d, dict) else None
         if not isinstance(uris, list) or not uris or not all(isinstance(u, str) for u in uris):
             return 400, {"error": "invalid_redirect_uri", "error_description": "redirect_uris manque."}, {}
-        methode = d.get("token_endpoint_auth_method") or "none"
-        methode = methode if methode in METHODES_CLIENT else "none"
+        method = d.get("token_endpoint_auth_method") or "none"
+        method = method if method in CLIENT_AUTH_METHODS else "none"
         r = {"client_id": secrets.token_urlsafe(16), "client_id_issued_at": int(time.time()),
              "client_name": str(d.get("client_name") or "client")[:80], "redirect_uris": uris,
              "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"],
-             "token_endpoint_auth_method": methode}
-        if methode != "none":
+             "token_endpoint_auth_method": method}
+        if method != "none":
             r["client_secret"], r["client_secret_expires_at"] = secrets.token_urlsafe(24), 0
         return 201, r, {}
-    form = dict(urllib.parse.parse_qsl(corps.decode("utf-8", "replace")))
+    form = dict(urllib.parse.parse_qsl(body.decode("utf-8", "replace")))
     if form.get("grant_type") not in ("authorization_code", "refresh_token"):
         return 400, {"error": "unsupported_grant_type"}, {}
     return 200, {"access_token": secrets.token_urlsafe(24), "token_type": "Bearer", "expires_in": 30 * 24 * 3600,
                  "refresh_token": secrets.token_urlsafe(24)}, {"Cache-Control": "no-store"}
-# --- fin de l'OAuth ouvert ---
+# --- end of open OAuth ---
 
 
-# --- Qui parle : le même bloc dans chaque serveur (un test le vérifie) ---
-# La ligne de requête dit QUI appelle (l'appli Claude, Gemini, Home Assistant),
-# jamais avec un jeton ni un code : ua= le premier produit du User-Agent,
-# client= le nom donné au /register, retour= l'hôte de l'adresse de retour à
-# /authorize (claude.ai, googleusercontent.com…), grant= à /token, rpc= la
-# méthode JSON-RPC (et l'outil, pour tools/call), erreur= les codes JSON-RPC,
-# ou « outil » quand un outil rend isError. Les valeurs n'ont pas d'espace :
-# clé=valeur, que `| logfmt` lit dans Loki.
-def propre(s, n=40):
-    """Une valeur de journal : courte, sans espace ni caractère de contrôle (elle vient du client)."""
+# --- Who is calling: the same block in every server (a test checks it) ---
+# The request log line says WHO is calling (the Claude app, Gemini, Home
+# Assistant), never with a token or a code: ua= the first product of the
+# User-Agent, client= the name given at /register, retour= the host of the
+# redirect address at /authorize (claude.ai, googleusercontent.com…), grant= at
+# /token, rpc= the JSON-RPC method (and the tool, for tools/call), erreur= the
+# JSON-RPC codes, or "outil" when a tool returns isError. Values have no
+# spaces: key=value, which `| logfmt` reads in Loki. These keys and values
+# stay in French on purpose: Loki queries read them.
+def log_safe(s, n=40):
+    """A log value: short, without spaces or control characters (it comes from the client)."""
     return re.sub(r"[^\w.:/@#+()-]", "", re.sub(r"\s+", "_", str(s).strip()))[:n] or "?"
 
 
 def rpc(m):
     if not isinstance(m, dict):
         return "invalide"
-    methode = str(m.get("method") or "invalide")
-    if methode == "tools/call" and isinstance(m.get("params"), dict):
-        return f"{methode}:{m['params'].get('name')}"
-    return methode
+    method = str(m.get("method") or "invalide")
+    if method == "tools/call" and isinstance(m.get("params"), dict):
+        return f"{method}:{m['params'].get('name')}"
+    return method
 
 
-def qui_parle(chemin, requete, entetes, corps=None):
-    """Les notes de la ligne de requête, d'après les entêtes et, une fois lu, le corps."""
+def who_is_calling(path, query, headers, body=None):
+    """The notes for the request log line, from the headers and, once read, the body."""
     notes = {}
-    if chemin == "/healthz":
+    if path == "/healthz":
         return notes
-    ua = entetes.get("User-Agent")
-    notes["ua"] = propre(ua.split(" ")[0], 48) if ua else "aucun"
-    if chemin == "/authorize":
-        retour = dict(urllib.parse.parse_qsl(requete)).get("redirect_uri", "")
-        notes["retour"] = propre(urllib.parse.urlparse(retour).netloc or "aucun")
-    if not corps:
+    ua = headers.get("User-Agent")
+    notes["ua"] = log_safe(ua.split(" ")[0], 48) if ua else "aucun"
+    if path == "/authorize":
+        redirect = dict(urllib.parse.parse_qsl(query)).get("redirect_uri", "")
+        notes["retour"] = log_safe(urllib.parse.urlparse(redirect).netloc or "aucun")
+    if not body:
         return notes
-    if chemin == "/token":
-        notes["grant"] = propre(dict(urllib.parse.parse_qsl(corps.decode("utf-8", "replace"))).get("grant_type") or "aucun")
+    if path == "/token":
+        notes["grant"] = log_safe(dict(urllib.parse.parse_qsl(body.decode("utf-8", "replace"))).get("grant_type") or "aucun")
         return notes
     try:
-        d = json.loads(corps)
+        d = json.loads(body)
     except ValueError:
         return notes
-    if chemin == "/register" and isinstance(d, dict):
-        notes["client"] = propre(d.get("client_name") or "client")
-    if chemin == "/mcp":
+    if path == "/register" and isinstance(d, dict):
+        notes["client"] = log_safe(d.get("client_name") or "client")
+    if path == "/mcp":
         messages = d if isinstance(d, list) else [d]
-        notes["rpc"] = propre("+".join(rpc(m) for m in messages[:5]) + ("+etc" if len(messages) > 5 else ""), 80)
+        notes["rpc"] = log_safe("+".join(rpc(m) for m in messages[:5]) + ("+etc" if len(messages) > 5 else ""), 80)
     return notes
 
 
-def erreurs(reponses):
+def error_codes(responses):
     codes = []
-    for r in reponses:
+    for r in responses:
         if isinstance(r, dict) and "error" in r:
             codes.append(str(r["error"].get("code")))
         elif isinstance(r, dict) and isinstance(r.get("result"), dict) and r["result"].get("isError"):
             codes.append("outil")
     return ",".join(codes)
-# --- fin de qui parle ---
+# --- end of who is calling ---
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -625,66 +626,66 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def parse_request(self):
-        # Chaque requête repart à zéro : une connexion gardée ouverte en sert plusieurs.
+        # Each request starts fresh: a kept-alive connection serves several.
         ok = super().parse_request()
-        chemin, _, requete = self.path.partition("?")
-        self.notes = qui_parle(chemin, requete, self.headers) if ok else {}
+        path, _, query = self.path.partition("?")
+        self.notes = who_is_calling(path, query, self.headers) if ok else {}
         return ok
 
     def do_GET(self):
         if self.path == "/healthz":
             return self._send(200, b"ok\n", ctype="text/plain")
-        chemin, _, requete = self.path.partition("?")
-        r = oauth_get(chemin, requete, self.headers)
+        path, _, query = self.path.partition("?")
+        r = oauth_get(path, query, self.headers)
         if r:
             return self._send(*r)
-        # Pas de flux SSE côté serveur : la spécification demande 405 dans ce cas.
+        # No server-side SSE stream: the specification asks for 405 in that case.
         self._send(405 if self.path.startswith("/mcp") else 404)
 
     def do_DELETE(self):
         self._send(405 if self.path.startswith("/mcp") else 404)
 
     def do_POST(self):
-        chemin = self.path.split("?")[0]
-        if chemin not in ("/mcp", "/register", "/token"):
+        path = self.path.split("?")[0]
+        if path not in ("/mcp", "/register", "/token"):
             return self._send(404)
         length = int(self.headers.get("Content-Length") or 0)
         if length > MAX_BODY:
             return self._send(413)
-        corps = self.rfile.read(length)
-        self.notes = qui_parle(chemin, "", self.headers, corps)
-        _appel.notes = self.notes
-        if chemin != "/mcp":
-            return self._send(*oauth_post(chemin, corps))
+        body = self.rfile.read(length)
+        self.notes = who_is_calling(path, "", self.headers, body)
+        _call.notes = self.notes
+        if path != "/mcp":
+            return self._send(*oauth_post(path, body))
         try:
-            payload = json.loads(corps or b"null")
+            payload = json.loads(body or b"null")
         except ValueError:
             return self._send(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
         replies = [r for r in map(handle, payload if isinstance(payload, list) else [payload]) if r is not None]
-        if erreurs(replies):
-            self.notes["erreur"] = erreurs(replies)
+        if error_codes(replies):
+            self.notes["erreur"] = error_codes(replies)
         if isinstance(payload, list):
             return self._send(200, replies) if replies else self._send(202)
         self._send(200, replies[0]) if replies else self._send(202)
 
     def log_message(self, fmt, *args):
-        # Une ligne par requête, sans l'adresse du client ni la question.
+        # One line per request, without the client's address or the question.
         notes = " ".join(f"{k}={v}" for k, v in getattr(self, "notes", {}).items())
         print(f"articles: {self.command} {self.path.split("?")[0]} {args[1] if len(args) > 1 else ''} {notes}".rstrip(),
               file=sys.stderr, flush=True)
 
 
-def prechauffe():
-    # Le corpus se charge au démarrage, pas à la première question posée à voix haute.
+def preload():
+    # The corpus loads at startup, not at the first question asked aloud.
     try:
         d = corpus()
-        print(f"articles: corpus {len(d['troncons'])} tronçons, {len(d['articles'])} articles "
-              f"(index du {d['genere']})", file=sys.stderr, flush=True)
-    except Exception as e:  # noqa: BLE001 — le prochain appel réessaie
+        print(f"articles: corpus {len(d['chunks'])} chunks, {len(d['articles'])} articles "
+              f"(index of {d['generated']})", file=sys.stderr, flush=True)
+    except Exception as e:  # noqa: BLE001 — the next call retries
         print(f"articles: preload failed: {e!r}", file=sys.stderr, flush=True)
 
 
 if __name__ == "__main__":
     print(f"articles: listening on {HOST or '*'}:{PORT}", file=sys.stderr, flush=True)
-    threading.Thread(target=prechauffe, daemon=True).start()
+    threading.Thread(target=preload, daemon=True).start()
     ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()

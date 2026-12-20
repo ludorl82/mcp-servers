@@ -1,7 +1,7 @@
-# web : lire une page web. CE SERVEUR EST UN PROXY : ne lui donnez jamais
-# d'adresse publique sans authentification devant. Il refuse lui-même les
-# adresses qui ne sont pas sur Internet ; networkpolicy.yaml fait la même
-# chose une deuxième fois, dans le réseau du cluster.
+# web: read a web page. THIS SERVER IS A PROXY: never give it a public
+# address without authentication in front of it. It refuses on its own the
+# addresses that are not on the Internet; networkpolicy.yaml does the same
+# thing a second time, in the cluster network.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
