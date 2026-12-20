@@ -1,9 +1,9 @@
-# Base Kustomize pour articles : un Deployment et un Service, sans namespace.
-# server.py est monté depuis un ConfigMap généré ; son nom porte un hash du
-# fichier, donc un changement de server.py redéploie le pod. Pas d'image à
-# construire : l'image python officielle suffit, rien n'est installé.
+# Kustomize base for articles: a Deployment and a Service, no namespace.
+# server.py is mounted from a generated ConfigMap; its name carries a hash of
+# the file, so a change to server.py redeploys the pod. No image to build:
+# the official python image is enough, nothing is installed.
 #
-# S'en servir de l'extérieur :
+# Using it from elsewhere:
 #   resources:
 #     - https://github.com/ludorl82/mcp-servers//articles?ref=<commit>
 apiVersion: kustomize.config.k8s.io/v1beta1

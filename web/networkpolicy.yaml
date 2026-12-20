@@ -1,11 +1,11 @@
-# La sortie du serveur : le DNS du cluster, et les ports 80 et 443 vers
-# Internet seulement. Les plages privées, locales, CGNAT et de lien local
-# (169.254.169.254, les métadonnées d'un nuage) sont exclues : même si la
-# vérification de server.py ratait un cas, le cluster ne laisserait pas
-# passer. Il faut un plugin réseau qui applique les NetworkPolicy en sortie.
+# The server's egress: the cluster DNS, and ports 80 and 443 to the
+# Internet only. Private, local, CGNAT and link-local ranges
+# (169.254.169.254, a cloud's metadata) are excluded: even if the check in
+# server.py missed a case, the cluster would not let it through. This needs a
+# network plugin that enforces egress NetworkPolicies.
 #
-# L'entrée n'est pas fermée ici : qui peut appeler le serveur dépend de
-# l'endroit où on le déploie. Ajoutez une règle d'entrée à côté.
+# Ingress is not closed here: who may call the server depends on where it is
+# deployed. Add an ingress rule alongside.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

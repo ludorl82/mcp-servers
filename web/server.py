@@ -1,36 +1,36 @@
 #!/usr/bin/env python3
-"""Serveur MCP « web » : lire une page web, et dire où elle mène vraiment.
+"""MCP server "web": read a web page, and say where it really leads.
 
-Un outil, `lire_page` : il va chercher une adresse, suit les redirections et
-rend le texte lisible de la page d'arrivée. Les redirections passent EN
-PREMIER dans la réponse, avec chaque saut et l'adresse finale, et une phrase
-le dit quand on change de site. C'est la raison d'être du serveur : un index
-de recherche peut montrer une vieille copie d'un site qui, en vrai, renvoie
-ailleurs depuis des années ; lue en direct, la redirection saute aux yeux.
+One tool, `lire_page`: it fetches an address, follows the redirects and
+returns the readable text of the landing page. The redirects come FIRST in
+the answer, with every hop and the final address, and a sentence says so
+when the site changes. That is the server's reason to exist: a search index
+can show an old copy of a site that, in reality, has been sending visitors
+elsewhere for years; read live, the redirect is plain to see.
 
-Sont suivies, et nommées comme telles :
-- les redirections HTTP (301, 302, 303, 307, 308) ;
-- la balise <meta http-equiv="refresh">, si elle part en moins de 30 s.
-Une redirection en JavaScript (window.location…) n'est PAS exécutée : la
-réponse signale qu'il y en a une, et vers où si l'adresse est écrite en clair.
+Followed, and named as such:
+- HTTP redirects (301, 302, 303, 307, 308);
+- the <meta http-equiv="refresh"> tag, if it fires in less than 30 s.
+A JavaScript redirect (window.location…) is NOT executed: the answer reports
+that there is one, and where to if the address is written out in clear.
 
-UN SERVEUR QUI VA CHERCHER N'IMPORTE QUELLE ADRESSE EST UN PROXY. Il ne doit
-jamais avoir d'adresse publique sans authentification devant. Il refuse
-lui-même tout ce qui n'est pas Internet : adresses privées, locales, de
-lien local (169.254.169.254, les métadonnées d'un nuage), CGNAT, multicast,
-réservées. Chaque saut est vérifié, et la connexion se fait sur l'adresse IP
-vérifiée, pas sur un nom résolu une deuxième fois (un DNS qui changerait de
-réponse entre les deux ne passe pas). Ports 80 et 443 seulement. Dans
-Kubernetes, une NetworkPolicy en sortie fait la même chose une deuxième fois.
+A SERVER THAT FETCHES ANY ADDRESS IS A PROXY. It must never have a public
+address without authentication in front of it. It refuses on its own
+anything that is not the Internet: private, local, link-local
+(169.254.169.254, a cloud's metadata), CGNAT, multicast and reserved
+addresses. Every hop is checked, and the connection is made to the checked
+IP address, not to a name resolved a second time (a DNS that would change its
+answer between the two does not get through). Ports 80 and 443 only. In
+Kubernetes, an egress NetworkPolicy does the same thing a second time.
 
-Bornes : 10 sauts, 15 s par requête et 40 s en tout, 3 Mo lus au plus ; 8000 caractères de
-texte rendus par défaut, et `debut` pour lire la suite.
+Limits: 10 hops, 15 s per request and 40 s in total, at most 3 MB read; 8000
+characters of text returned by default, and `debut` to read on.
 
-Configuration, par variables d'environnement :
-- HOST, PORT : l'adresse d'écoute. Défaut : toutes les interfaces, port 8080.
+Configuration, through environment variables:
+- HOST, PORT: the listen address. Default: all interfaces, port 8080.
 
-Transport, comme hockey : MCP « Streamable HTTP » sans état, réponse JSON
-simple, bibliothèque standard seulement.
+Transport, like hockey: stateless MCP "Streamable HTTP", plain JSON
+response, standard library only.
 """
 import inspect
 import ipaddress
@@ -55,16 +55,16 @@ PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 MAX_BODY = 64 * 1024
 USER_AGENT = "mcp-servers-web/1.0 (+https://github.com/ludorl82/mcp-servers)"
 
-MAX_SAUTS = 10
-DELAI_S = 15
-DELAI_TOTAL_S = 40
-MAX_LU = 3 * 1024 * 1024
+MAX_HOPS = 10
+TIMEOUT_S = 15
+TOTAL_TIMEOUT_S = 40
+MAX_READ = 3 * 1024 * 1024
 PORTS = {"http": 80, "https": 443}
 REFRESH_MAX_S = 30
-CARACTERES = 8000
-CARACTERES_MAX = 30000
+DEFAULT_CHARS = 8000
+MAX_CHARS = 30000
 
-STATUTS = {
+STATUS_TEXT = {
     200: "OK", 203: "OK (copie)", 204: "page vide",
     301: "déplacée pour de bon", 302: "déplacée pour l'instant", 303: "voir ailleurs",
     307: "déplacée pour l'instant", 308: "déplacée pour de bon",
@@ -75,373 +75,373 @@ STATUTS = {
 }
 
 
-class Refus(Exception):
-    """L'adresse ne sera pas lue ; le message dit pourquoi, prêt à être répété."""
+class Refusal(Exception):
+    """The address will not be read; the message says why, ready to be repeated."""
 
 
-# --- L'adresse : la normaliser, la vérifier -------------------------------------
+# --- The address: normalise it, check it ---------------------------------------
 
 
 def normalise(url):
-    """Une adresse tapée ou dictée → (schéma, hôte, port, chemin+requête, adresse complète)."""
+    """A typed or dictated address → (scheme, host, port, path+query, full address)."""
     url = (url or "").strip()
     if not url:
-        raise Refus("Il faut une adresse, comme « exemple.com » ou « https://exemple.com/page ».")
+        raise Refusal("Il faut une adresse, comme « exemple.com » ou « https://exemple.com/page ».")
     if "://" not in url:
         url = "https://" + url.lstrip("/")
     p = urllib.parse.urlsplit(url)
-    schema = p.scheme.lower()
-    if schema not in PORTS:
-        raise Refus(f"Je ne lis que des adresses web (http ou https), pas « {schema}: ».")
+    scheme = p.scheme.lower()
+    if scheme not in PORTS:
+        raise Refusal(f"Je ne lis que des adresses web (http ou https), pas « {scheme}: ».")
     if p.username or p.password:
-        raise Refus("L'adresse contient un identifiant ou un mot de passe ; je ne l'envoie pas.")
-    hote = (p.hostname or "").rstrip(".")
-    if not hote:
-        raise Refus(f"Je ne trouve pas de nom de site dans « {url} ».")
+        raise Refusal("L'adresse contient un identifiant ou un mot de passe ; je ne l'envoie pas.")
+    host = (p.hostname or "").rstrip(".")
+    if not host:
+        raise Refusal(f"Je ne trouve pas de nom de site dans « {url} ».")
     try:
-        port = p.port or PORTS[schema]
+        port = p.port or PORTS[scheme]
     except ValueError:
-        raise Refus(f"Le port de « {url} » n'est pas un nombre.")
+        raise Refusal(f"Le port de « {url} » n'est pas un nombre.")
     if port not in PORTS.values():
-        raise Refus(f"Je ne lis que les ports web habituels (80 et 443), pas le port {port}.")
+        raise Refusal(f"Je ne lis que les ports web habituels (80 et 443), pas le port {port}.")
     try:
-        ipaddress.ip_address(hote)
+        ipaddress.ip_address(host)
     except ValueError:
         try:
-            hote = hote.encode("idna").decode("ascii").lower()
+            host = host.encode("idna").decode("ascii").lower()
         except UnicodeError:
-            raise Refus(f"Le nom de site « {hote} » n'est pas valide.")
-    chemin = urllib.parse.quote(p.path or "/", safe="/%:@!$&'()*+,;=-._~")
-    requete = urllib.parse.quote(p.query, safe="=&%:@!$'()*+,;/?-._~") if p.query else ""
-    cible = chemin + ("?" + requete if requete else "")
-    nom = f"[{hote}]" if ":" in hote else hote
-    complet = f"{schema}://{nom}{'' if port == PORTS[schema] else ':' + str(port)}{cible}"
-    return schema, hote, port, cible, complet
+            raise Refusal(f"Le nom de site « {host} » n'est pas valide.")
+    path = urllib.parse.quote(p.path or "/", safe="/%:@!$&'()*+,;=-._~")
+    query = urllib.parse.quote(p.query, safe="=&%:@!$'()*+,;/?-._~") if p.query else ""
+    target = path + ("?" + query if query else "")
+    name = f"[{host}]" if ":" in host else host
+    full_url = f"{scheme}://{name}{'' if port == PORTS[scheme] else ':' + str(port)}{target}"
+    return scheme, host, port, target, full_url
 
 
-def publique(ip):
-    """Une adresse joignable sur Internet ? (pas privée, locale, CGNAT, réservée…)"""
+def is_public(ip):
+    """An address reachable on the Internet? (not private, local, CGNAT, reserved…)"""
     ip = ipaddress.ip_address(ip)
     if getattr(ip, "ipv4_mapped", None):
         ip = ip.ipv4_mapped
     return ip.is_global and not ip.is_multicast
 
 
-def resous(hote, port):
-    """Le nom → une adresse IP publique à laquelle se connecter. Refus si une seule ne l'est pas."""
+def resolve(host, port):
+    """The name → a public IP address to connect to. Refused if even one of them is not public."""
     try:
-        infos = socket.getaddrinfo(hote, port, type=socket.SOCK_STREAM)
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except socket.gaierror:
-        raise Refus(f"Le nom « {hote} » n'existe pas (le DNS ne le connaît pas).")
+        raise Refusal(f"Le nom « {host} » n'existe pas (le DNS ne le connaît pas).")
     ips = list(dict.fromkeys(i[4][0].split("%")[0] for i in infos))
-    privees = [ip for ip in ips if not publique(ip)]
-    if privees:
-        # Toutes les adresses doivent être publiques : un nom qui en mêle une
-        # privée est soit une erreur de configuration, soit une tentative.
-        raise Refus(f"« {hote} » mène à une adresse qui n'est pas sur Internet ({privees[0]}) ; "
-                    "je ne lis que des pages publiques.")
-    # IPv4 d'abord : un conteneur a rarement une route IPv6.
+    private_ips = [ip for ip in ips if not is_public(ip)]
+    if private_ips:
+        # Every address must be public: a name that mixes in a private one is
+        # either a configuration mistake or an attempt.
+        raise Refusal(f"« {host} » mène à une adresse qui n'est pas sur Internet ({private_ips[0]}) ; "
+                      "je ne lis que des pages publiques.")
+    # IPv4 first: a container rarely has an IPv6 route.
     return sorted(ips, key=lambda ip: ":" in ip)[0]
 
 
-def verifie(hote, port):
-    """Point d'entrée de la vérification ; les tests le remplacent pour viser 127.0.0.1."""
-    return resous(hote, port)
+def check_host(host, port):
+    """Entry point of the check; the tests replace it to target 127.0.0.1."""
+    return resolve(host, port)
 
 
-# --- La requête : un saut à la fois ----------------------------------------------
+# --- The request: one hop at a time ---------------------------------------------
 
 
-def requete(schema, hote, port, cible):
-    """Un GET sans suivre de redirection → (statut, en-têtes, corps, tronqué)."""
-    ip = verifie(hote, port)
-    classe = HTTPSConnection if schema == "https" else HTTPConnection
-    conn = classe(hote, port, timeout=DELAI_S)
-    # Se connecter à l'IP vérifiée, pas au nom : sinon le nom serait résolu une
-    # deuxième fois, et pourrait alors donner autre chose. Le nom reste celui
-    # de l'en-tête Host et du certificat (SNI), vérifié comme d'habitude.
-    conn._create_connection = lambda _adresse, *a, **k: socket.create_connection((ip, port), *a, **k)
+def fetch_once(scheme, host, port, target):
+    """A GET without following redirects → (status, headers, body, truncated)."""
+    ip = check_host(host, port)
+    conn_class = HTTPSConnection if scheme == "https" else HTTPConnection
+    conn = conn_class(host, port, timeout=TIMEOUT_S)
+    # Connect to the checked IP, not to the name: otherwise the name would be
+    # resolved a second time, and could then give something else. The name is
+    # still the one in the Host header and the certificate (SNI), checked as usual.
+    conn._create_connection = lambda _address, *a, **k: socket.create_connection((ip, port), *a, **k)
     try:
-        conn.request("GET", cible, headers={
+        conn.request("GET", target, headers={
             "User-Agent": USER_AGENT,
             "Accept": "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5",
             "Accept-Language": "fr-CA,fr;q=0.9,en;q=0.8",
             "Accept-Encoding": "gzip, deflate",
         })
-        rep = conn.getresponse()
-        corps = rep.read(MAX_LU + 1)
-        return rep.status, rep.headers, corps[:MAX_LU], len(corps) > MAX_LU
+        resp = conn.getresponse()
+        body = resp.read(MAX_READ + 1)
+        return resp.status, resp.headers, body[:MAX_READ], len(body) > MAX_READ
     finally:
         conn.close()
 
 
-def decompresse(corps, encodage):
-    encodage = (encodage or "").lower().strip()
-    if encodage not in ("gzip", "x-gzip", "deflate"):
-        return corps
-    d = zlib.decompressobj(zlib.MAX_WBITS | 32 if "gzip" in encodage else zlib.MAX_WBITS)
+def decompress_body(body, encoding):
+    encoding = (encoding or "").lower().strip()
+    if encoding not in ("gzip", "x-gzip", "deflate"):
+        return body
+    d = zlib.decompressobj(zlib.MAX_WBITS | 32 if "gzip" in encoding else zlib.MAX_WBITS)
     try:
-        return d.decompress(corps, MAX_LU)
+        return d.decompress(body, MAX_READ)
     except zlib.error:
-        if encodage == "deflate":   # du deflate « brut », sans en-tête zlib
-            return zlib.decompressobj(-zlib.MAX_WBITS).decompress(corps, MAX_LU)
+        if encoding == "deflate":   # "raw" deflate, without a zlib header
+            return zlib.decompressobj(-zlib.MAX_WBITS).decompress(body, MAX_READ)
         raise
 
 
-def jeu_de_caracteres(entetes, corps):
-    m = re.search(r"charset=[\"']?([\w.:-]+)", entetes.get("Content-Type") or "", re.I)
+def charset_of(headers, body):
+    m = re.search(r"charset=[\"']?([\w.:-]+)", headers.get("Content-Type") or "", re.I)
     if not m:
-        m = re.search(rb"<meta[^>]+charset=[\"']?([\w.:-]+)", corps[:4096], re.I)
-    nom = m.group(1) if m else "utf-8"
-    nom = nom.decode("ascii", "replace") if isinstance(nom, bytes) else nom
+        m = re.search(rb"<meta[^>]+charset=[\"']?([\w.:-]+)", body[:4096], re.I)
+    name = m.group(1) if m else "utf-8"
+    name = name.decode("ascii", "replace") if isinstance(name, bytes) else name
     try:
-        "".encode(nom)
-        return nom
+        "".encode(name)
+        return name
     except LookupError:
         return "utf-8"
 
 
-# --- Le texte de la page -----------------------------------------------------------
+# --- The page's text ---------------------------------------------------------------
 
-IGNORES = {"script", "style", "noscript", "template", "svg", "iframe", "object", "canvas", "select", "button"}
-ACCESSOIRES = {"nav", "header", "footer", "aside", "form"}
-ROLES_ACCESSOIRES = {"navigation", "banner", "contentinfo", "complementary", "search", "menu", "menubar", "dialog"}
-# Les menus d'une page moderne sont souvent des <div> : leur classe ou leur id les trahit.
-CLASSES_ACCESSOIRES = re.compile(r"(?:^|[\s_-])(?:menu|nav|navbar|navigation|sidebar|dropdown|toc|breadcrumbs?|"
+SKIPPED_TAGS = {"script", "style", "noscript", "template", "svg", "iframe", "object", "canvas", "select", "button"}
+BOILERPLATE_TAGS = {"nav", "header", "footer", "aside", "form"}
+BOILERPLATE_ROLES = {"navigation", "banner", "contentinfo", "complementary", "search", "menu", "menubar", "dialog"}
+# A modern page's menus are often <div>s: their class or id gives them away.
+BOILERPLATE_CLASSES = re.compile(r"(?:^|[\s_-])(?:menu|nav|navbar|navigation|sidebar|dropdown|toc|breadcrumbs?|"
                                  r"cookies?|consent|banner|footer|header|share|social|skip)(?:$|[\s_-])", re.I)
-BLOCS = {"p", "div", "section", "article", "main", "br", "li", "ul", "ol", "tr", "table", "blockquote",
-         "pre", "dd", "dt", "dl", "figure", "figcaption", "address", "hr", "h1", "h2", "h3", "h4", "h5", "h6",
-         "nav", "header", "footer", "aside", "form", "details", "summary"}
-# Entre deux de ces balises, le HTML compacte n'a souvent aucune espace (« Labo2026-10-27ludo »).
-ESPACES = {"a", "span", "time", "small", "label", "td", "th", "img", "abbr", "cite", "code"}
-VIDES = {"br", "hr", "img", "meta", "link", "input", "source", "wbr", "area", "base", "col", "embed", "track"}
+BLOCK_TAGS = {"p", "div", "section", "article", "main", "br", "li", "ul", "ol", "tr", "table", "blockquote",
+              "pre", "dd", "dt", "dl", "figure", "figcaption", "address", "hr", "h1", "h2", "h3", "h4", "h5", "h6",
+              "nav", "header", "footer", "aside", "form", "details", "summary"}
+# Between two of these tags, compact HTML often has no space at all ("Labo2026-10-27ludo").
+SPACED_TAGS = {"a", "span", "time", "small", "label", "td", "th", "img", "abbr", "cite", "code"}
+VOID_TAGS = {"br", "hr", "img", "meta", "link", "input", "source", "wbr", "area", "base", "col", "embed", "track"}
 
 
-class Lecteur(HTMLParser):
-    """Le texte d'une page, en trois couches : tout, sans les accessoires
-    (menus, pied de page…), et ce qui est dans <main> ou <article>."""
+class PageReader(HTMLParser):
+    """A page's text, in three layers: everything, without the boilerplate
+    (menus, footer…), and what is inside <main> or <article>."""
 
     def __init__(self):
         super().__init__(convert_charrefs=True)
-        self.titre, self.dans_titre, self.titre_vu = "", False, False
-        self.pile = []
-        self.morceaux = []   # (texte, accessoire?, principal?)
-        self.refresh = self.canonique = self.langue = ""
+        self.title, self.in_title, self.title_seen = "", False, False
+        self.stack = []
+        self.pieces = []   # (text, boilerplate?, main?)
+        self.refresh = self.canonical = self.lang = ""
 
     def handle_starttag(self, tag, attrs):
         a = {k.lower(): (v or "") for k, v in attrs}
         if tag == "html":
-            self.langue = a.get("lang", "")
-        elif tag == "title" and not self.titre_vu and not self._dans("svg"):
-            self.dans_titre = True
+            self.lang = a.get("lang", "")
+        elif tag == "title" and not self.title_seen and not self._inside("svg"):
+            self.in_title = True
         elif tag == "meta" and a.get("http-equiv", "").lower() == "refresh" and not self.refresh:
             self.refresh = a.get("content", "")
-        elif tag == "link" and "canonical" in a.get("rel", "").lower().split() and not self.canonique:
-            self.canonique = a.get("href", "")
-        if tag in BLOCS:
-            self.morceaux.append(("\n", False, False))
+        elif tag == "link" and "canonical" in a.get("rel", "").lower().split() and not self.canonical:
+            self.canonical = a.get("href", "")
+        if tag in BLOCK_TAGS:
+            self.pieces.append(("\n", False, False))
         if tag in ("h1", "h2", "h3"):
-            self.morceaux.append(("\n", False, False))
-        if tag in ESPACES:
-            self.morceaux.append((" ", *self._etat()))
+            self.pieces.append(("\n", False, False))
+        if tag in SPACED_TAGS:
+            self.pieces.append((" ", *self._state()))
         if tag == "li":
-            self.morceaux.append(("• ", *self._etat()))
-        if tag not in VIDES:
-            accessoire = (tag in ACCESSOIRES or a.get("role", "").lower() in ROLES_ACCESSOIRES
-                          or a.get("aria-hidden") == "true" or "hidden" in a
-                          or tag not in ("html", "body", "main", "article")
-                          and bool(CLASSES_ACCESSOIRES.search(a.get("class", "") + " " + a.get("id", ""))))
-            self.pile.append((tag, accessoire))
+            self.pieces.append(("• ", *self._state()))
+        if tag not in VOID_TAGS:
+            boilerplate = (tag in BOILERPLATE_TAGS or a.get("role", "").lower() in BOILERPLATE_ROLES
+                           or a.get("aria-hidden") == "true" or "hidden" in a
+                           or tag not in ("html", "body", "main", "article")
+                           and bool(BOILERPLATE_CLASSES.search(a.get("class", "") + " " + a.get("id", ""))))
+            self.stack.append((tag, boilerplate))
 
     def handle_startendtag(self, tag, attrs):
         self.handle_starttag(tag, attrs)
-        if tag not in VIDES:
+        if tag not in VOID_TAGS:
             self.handle_endtag(tag)
 
     def handle_endtag(self, tag):
-        if tag == "title" and self.dans_titre:
-            self.dans_titre, self.titre_vu = False, True
-        if tag in ESPACES:
-            self.morceaux.append((" ", *self._etat()))
-        if self._dans(tag):
-            # Fermer jusqu'à la balise ouverte correspondante : le HTML réel en oublie.
-            while self.pile and self.pile.pop()[0] != tag:
+        if tag == "title" and self.in_title:
+            self.in_title, self.title_seen = False, True
+        if tag in SPACED_TAGS:
+            self.pieces.append((" ", *self._state()))
+        if self._inside(tag):
+            # Close up to the matching open tag: real-world HTML forgets some.
+            while self.stack and self.stack.pop()[0] != tag:
                 pass
-        if tag in BLOCS:
-            self.morceaux.append(("\n", False, False))
+        if tag in BLOCK_TAGS:
+            self.pieces.append(("\n", False, False))
 
-    def _dans(self, *tags):
-        return any(t in tags for t, _ in self.pile)
+    def _inside(self, *tags):
+        return any(t in tags for t, _ in self.stack)
 
-    def _etat(self):
-        return any(acc for _, acc in self.pile), self._dans("main", "article")
+    def _state(self):
+        return any(boiler for _, boiler in self.stack), self._inside("main", "article")
 
     def handle_data(self, data):
-        if self.dans_titre:
-            self.titre += data
+        if self.in_title:
+            self.title += data
             return
-        if self._dans("head", *IGNORES):
+        if self._inside("head", *SKIPPED_TAGS):
             return
-        self.morceaux.append((data, *self._etat()))
+        self.pieces.append((data, *self._state()))
 
-    def texte(self, garde):
-        brut = "".join(t for t, accessoire, principal in self.morceaux if t == "\n" or garde(accessoire, principal))
-        # Une ligne par bloc, sans lignes vides : la limite de caractères va au texte.
-        lignes = (re.sub(r"\s+", " ", l).strip() for l in brut.split("\n"))
-        return "\n".join(l for l in lignes if l and l != "•")
+    def text(self, keep):
+        raw = "".join(t for t, boilerplate, main_text in self.pieces if t == "\n" or keep(boilerplate, main_text))
+        # One line per block, no empty lines: the character limit goes to the text.
+        lines = (re.sub(r"\s+", " ", l).strip() for l in raw.split("\n"))
+        return "\n".join(l for l in lines if l and l != "•")
 
-    def lisible(self):
-        """Le cœur de la page (<main>, <article>) s'il en porte au moins le quart,
-        sinon tout sauf les accessoires, sinon tout (une page faite que de menus)."""
-        tout = self.texte(lambda acc, princ: True)
-        principal = self.texte(lambda acc, princ: princ and not acc)
-        if principal and len(principal) * 4 >= len(tout):
-            return principal
-        return self.texte(lambda acc, princ: not acc) or tout
+    def readable(self):
+        """The heart of the page (<main>, <article>) if it holds at least a quarter of it,
+        otherwise everything but the boilerplate, otherwise everything (a page made only of menus)."""
+        everything = self.text(lambda boiler, in_main: True)
+        main_text = self.text(lambda boiler, in_main: in_main and not boiler)
+        if main_text and len(main_text) * 4 >= len(everything):
+            return main_text
+        return self.text(lambda boiler, in_main: not boiler) or everything
 
 
 JS_REDIRECTION = re.compile(
     r"""(?:window\.|document\.|top\.|self\.)?location(?:\.href)?\s*(?:=|\.replace\(|\.assign\()\s*["']([^"']+)["']""")
 
 
-def refresh_vers(contenu):
-    """« 0; url=https://… » → (délai, adresse) ; (None, "") si ce n'en est pas un."""
-    m = re.match(r"\s*(\d+)(?:\.\d*)?\s*(?:[;,]\s*(?:url\s*=\s*)?[\"']?([^\"'\s]+)[\"']?)?", contenu or "", re.I)
+def parse_refresh(content):
+    """« 0; url=https://… » → (delay, address); (None, "") if it is not one."""
+    m = re.match(r"\s*(\d+)(?:\.\d*)?\s*(?:[;,]\s*(?:url\s*=\s*)?[\"']?([^\"'\s]+)[\"']?)?", content or "", re.I)
     if not m or not m.group(2):
         return None, ""
     return int(m.group(1)), m.group(2)
 
 
-# --- L'outil --------------------------------------------------------------------------
+# --- The tool ---------------------------------------------------------------------------
 
 
-def domaine(hote):
-    return hote[4:] if hote.startswith("www.") else hote
+def site_domain(host):
+    return host[4:] if host.startswith("www.") else host
 
 
-def statut_dit(code):
-    return f"{code} ({STATUTS[code]})" if code in STATUTS else str(code)
+def status_label(code):
+    return f"{code} ({STATUS_TEXT[code]})" if code in STATUS_TEXT else str(code)
 
 
-def taille_dite(n):
+def size_label(n):
     return f"{n} octets" if n < 1024 else f"{n // 1024} Ko" if n < 1024 * 1024 else f"{n / 1048576:.1f} Mo"
 
 
-def lire_page(url="", caracteres=CARACTERES, debut=0):
-    caracteres = max(500, min(int(caracteres or CARACTERES), CARACTERES_MAX))
+def lire_page(url="", caracteres=DEFAULT_CHARS, debut=0):
+    caracteres = max(500, min(int(caracteres or DEFAULT_CHARS), MAX_CHARS))
     debut = max(0, int(debut or 0))
-    schema, hote, port, cible, adresse = normalise(url)
-    depart = hote
-    sauts = []          # (statut ou « meta refresh », de, vers)
-    vues = {adresse}
-    fin = time.monotonic() + DELAI_TOTAL_S
+    scheme, host, port, target, address = normalise(url)
+    start_host = host
+    hops = []          # (status or "meta refresh", from, to)
+    seen = {address}
+    deadline = time.monotonic() + TOTAL_TIMEOUT_S
     while True:
-        if time.monotonic() > fin:
-            raise Refus(f"Les redirections prennent plus de {DELAI_TOTAL_S} secondes ; j'arrête à {adresse}.")
+        if time.monotonic() > deadline:
+            raise Refusal(f"Les redirections prennent plus de {TOTAL_TIMEOUT_S} secondes ; j'arrête à {address}.")
         try:
-            statut, entetes, corps, tronque = requete(schema, hote, port, cible)
-        except Refus as e:
-            if not sauts:
+            status, headers, body, truncated = fetch_once(scheme, host, port, target)
+        except Refusal as e:
+            if not hops:
                 raise
-            raise Refus(f"{e} (C'est là que mène la redirection depuis {sauts[0][1]}.)")
-        suivante, comment = None, None
-        if statut in (301, 302, 303, 307, 308) and entetes.get("Location"):
-            suivante, comment = urllib.parse.urljoin(adresse, entetes["Location"].strip()), statut
+            raise Refusal(f"{e} (C'est là que mène la redirection depuis {hops[0][1]}.)")
+        next_url, comment = None, None
+        if status in (301, 302, 303, 307, 308) and headers.get("Location"):
+            next_url, comment = urllib.parse.urljoin(address, headers["Location"].strip()), status
         page = None
-        type_contenu = (entetes.get("Content-Type") or "").split(";")[0].strip().lower()
-        if suivante is None and type_contenu in ("text/html", "application/xhtml+xml") or (
-                suivante is None and not type_contenu and corps.lstrip()[:1] == b"<"):
-            corps = decompresse(corps, entetes.get("Content-Encoding"))
-            page = Lecteur()
-            page.feed(corps.decode(jeu_de_caracteres(entetes, corps), "replace"))
+        content_type = (headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if next_url is None and content_type in ("text/html", "application/xhtml+xml") or (
+                next_url is None and not content_type and body.lstrip()[:1] == b"<"):
+            body = decompress_body(body, headers.get("Content-Encoding"))
+            page = PageReader()
+            page.feed(body.decode(charset_of(headers, body), "replace"))
             page.close()
-            delai, vers = refresh_vers(page.refresh)
-            if vers and delai <= REFRESH_MAX_S:
-                suivante, comment = urllib.parse.urljoin(adresse, vers), "meta refresh"
-        if suivante is None:
+            delay, dst = parse_refresh(page.refresh)
+            if dst and delay <= REFRESH_MAX_S:
+                next_url, comment = urllib.parse.urljoin(address, dst), "meta refresh"
+        if next_url is None:
             break
-        if len(sauts) >= MAX_SAUTS:
-            raise Refus(f"Plus de {MAX_SAUTS} redirections à partir de {sauts[0][1]} ; j'arrête là. "
-                        f"La dernière menait à {suivante}.")
+        if len(hops) >= MAX_HOPS:
+            raise Refusal(f"Plus de {MAX_HOPS} redirections à partir de {hops[0][1]} ; j'arrête là. "
+                          f"La dernière menait à {next_url}.")
         try:
-            prochain = normalise(suivante)
-        except Refus as e:
-            raise Refus(f"{adresse} redirige vers {suivante}, que je ne lis pas : {e}")
-        sauts.append((comment, adresse, prochain[4]))
-        if prochain[4] in vues:
-            raise Refus("Les redirections tournent en rond : " + " → ".join([sauts[0][1]] + [s[2] for s in sauts]) + ".")
-        vues.add(prochain[4])
-        schema, hote, port, cible, adresse = prochain
+            next_hop = normalise(next_url)
+        except Refusal as e:
+            raise Refusal(f"{address} redirige vers {next_url}, que je ne lis pas : {e}")
+        hops.append((comment, address, next_hop[4]))
+        if next_hop[4] in seen:
+            raise Refusal("Les redirections tournent en rond : " + " → ".join([hops[0][1]] + [s[2] for s in hops]) + ".")
+        seen.add(next_hop[4])
+        scheme, host, port, target, address = next_hop
 
-    lignes = []
-    if sauts:
-        if domaine(hote) != domaine(depart):
-            lignes.append(f"Attention : {depart} redirige vers un AUTRE site, {hote}. "
-                          f"La page lue est celle de {hote}.")
+    lines = []
+    if hops:
+        if site_domain(host) != site_domain(start_host):
+            lines.append(f"Attention : {start_host} redirige vers un AUTRE site, {host}. "
+                         f"La page lue est celle de {host}.")
         else:
-            lignes.append(f"L'adresse redirige, sans changer de site ({hote}).")
-        lignes.append(f"Adresse demandée : {sauts[0][1]}")
-        lignes.append(f"Redirections ({len(sauts)}) :")
-        for i, (comment, de, vers) in enumerate(sauts, 1):
-            quoi = statut_dit(comment) if isinstance(comment, int) else "balise meta refresh dans la page"
-            lignes.append(f"  {i}. {quoi} : {de} → {vers}")
-        lignes.append(f"Adresse finale : {adresse}")
+            lines.append(f"L'adresse redirige, sans changer de site ({host}).")
+        lines.append(f"Adresse demandée : {hops[0][1]}")
+        lines.append(f"Redirections ({len(hops)}) :")
+        for i, (comment, src, dst) in enumerate(hops, 1):
+            what = status_label(comment) if isinstance(comment, int) else "balise meta refresh dans la page"
+            lines.append(f"  {i}. {what} : {src} → {dst}")
+        lines.append(f"Adresse finale : {address}")
     else:
-        lignes.append(f"Adresse : {adresse} (aucune redirection).")
-    ctype = entetes.get("Content-Type") or "type inconnu"
-    lignes.append(f"Réponse : {statut_dit(statut)}, {ctype.split(';')[0]}, {taille_dite(len(corps))}"
-                  + (" (coupé : page trop lourde)" if tronque else "") + ".")
-    if statut >= 400:
-        lignes.append("La page répond par une erreur : ce qui suit est la page d'erreur du site, pas le contenu voulu.")
+        lines.append(f"Adresse : {address} (aucune redirection).")
+    ctype = headers.get("Content-Type") or "type inconnu"
+    lines.append(f"Réponse : {status_label(status)}, {ctype.split(';')[0]}, {size_label(len(body))}"
+                 + (" (coupé : page trop lourde)" if truncated else "") + ".")
+    if status >= 400:
+        lines.append("La page répond par une erreur : ce qui suit est la page d'erreur du site, pas le contenu voulu.")
 
     if page is None:
-        type_contenu = ctype.split(";")[0].strip().lower()
-        if type_contenu.startswith("text/") or type_contenu.endswith(("json", "xml")):
-            corps = decompresse(corps, entetes.get("Content-Encoding"))
-            texte = corps.decode(jeu_de_caracteres(entetes, corps), "replace").strip()
+        content_type = ctype.split(";")[0].strip().lower()
+        if content_type.startswith("text/") or content_type.endswith(("json", "xml")):
+            body = decompress_body(body, headers.get("Content-Encoding"))
+            text = body.decode(charset_of(headers, body), "replace").strip()
         else:
-            lignes.append(f"Ce n'est pas une page de texte ({type_contenu or 'type inconnu'}) : je n'en extrais rien.")
-            return "\n".join(lignes)
+            lines.append(f"Ce n'est pas une page de texte ({content_type or 'type inconnu'}) : je n'en extrais rien.")
+            return "\n".join(lines)
     else:
-        titre = re.sub(r"\s+", " ", page.titre).strip()
-        if titre:
-            lignes.append(f"Titre : {titre}")
-        if page.langue:
-            lignes.append(f"Langue : {page.langue}")
-        if page.canonique:
-            canon = urllib.parse.urljoin(adresse, page.canonique)
-            hote_canon = urllib.parse.urlsplit(canon).hostname or ""
-            if domaine(hote_canon) != domaine(hote):
-                lignes.append(f"Adresse canonique sur un autre site : {canon}")
-        delai, vers = refresh_vers(page.refresh)
-        if vers and delai > REFRESH_MAX_S:
-            lignes.append(f"La page renvoie vers {urllib.parse.urljoin(adresse, vers)} après {delai} s (non suivi).")
-        texte = page.lisible()
-        # Une page presque vide qui assigne window.location est une redirection ;
-        # dans une vraie page, la même ligne est un bouton ou un menu.
-        js = len(texte) < 300 and JS_REDIRECTION.search(corps.decode("utf-8", "replace"))
-        if js and urllib.parse.urljoin(adresse, js.group(1)) != adresse:
-            lignes.append(f"La page semble rediriger en JavaScript vers {urllib.parse.urljoin(adresse, js.group(1))} "
-                          "(non suivi : je n'exécute pas le JavaScript).")
+        title = re.sub(r"\s+", " ", page.title).strip()
+        if title:
+            lines.append(f"Titre : {title}")
+        if page.lang:
+            lines.append(f"Langue : {page.lang}")
+        if page.canonical:
+            canon = urllib.parse.urljoin(address, page.canonical)
+            canon_host = urllib.parse.urlsplit(canon).hostname or ""
+            if site_domain(canon_host) != site_domain(host):
+                lines.append(f"Adresse canonique sur un autre site : {canon}")
+        delay, dst = parse_refresh(page.refresh)
+        if dst and delay > REFRESH_MAX_S:
+            lines.append(f"La page renvoie vers {urllib.parse.urljoin(address, dst)} après {delay} s (non suivi).")
+        text = page.readable()
+        # A nearly empty page that assigns window.location is a redirect;
+        # in a real page, the same line is a button or a menu.
+        js = len(text) < 300 and JS_REDIRECTION.search(body.decode("utf-8", "replace"))
+        if js and urllib.parse.urljoin(address, js.group(1)) != address:
+            lines.append(f"La page semble rediriger en JavaScript vers {urllib.parse.urljoin(address, js.group(1))} "
+                         "(non suivi : je n'exécute pas le JavaScript).")
 
-    if not corps.strip():
-        lignes.append("La page est vide.")
-        return "\n".join(lignes)
-    if not texte:
-        lignes.append("La page ne contient aucun texte lisible (elle s'affiche peut-être entièrement en JavaScript).")
-        return "\n".join(lignes)
-    morceau = texte[debut:debut + caracteres]
-    if debut >= len(texte):
-        lignes.append(f"Le texte fait {len(texte)} caractères ; rien après le caractère {debut}.")
-        return "\n".join(lignes)
-    lignes.append(f"Texte ({len(texte)} caractères"
-                  + (f", à partir du caractère {debut}" if debut else "") + ") :")
-    lignes.append("")
-    lignes.append(morceau)
-    if debut + caracteres < len(texte):
-        lignes.append("")
-        lignes.append(f"[…] Suite coupée : rappeler avec debut={debut + caracteres} pour lire la suite.")
-    return "\n".join(lignes)
+    if not body.strip():
+        lines.append("La page est vide.")
+        return "\n".join(lines)
+    if not text:
+        lines.append("La page ne contient aucun texte lisible (elle s'affiche peut-être entièrement en JavaScript).")
+        return "\n".join(lines)
+    chunk = text[debut:debut + caracteres]
+    if debut >= len(text):
+        lines.append(f"Le texte fait {len(text)} caractères ; rien après le caractère {debut}.")
+        return "\n".join(lines)
+    lines.append(f"Texte ({len(text)} caractères"
+                 + (f", à partir du caractère {debut}" if debut else "") + ") :")
+    lines.append("")
+    lines.append(chunk)
+    if debut + caracteres < len(text):
+        lines.append("")
+        lines.append(f"[…] Suite coupée : rappeler avec debut={debut + caracteres} pour lire la suite.")
+    return "\n".join(lines)
 
 
 TOOLS = {
@@ -455,7 +455,7 @@ TOOLS = {
             "url": {"type": "string",
                     "description": "L'adresse à lire, avec ou sans https:// (« exemple.com », "
                                    "« https://exemple.com/page »)."},
-            "caracteres": {"type": "integer", "minimum": 500, "maximum": CARACTERES_MAX, "default": CARACTERES,
+            "caracteres": {"type": "integer", "minimum": 500, "maximum": MAX_CHARS, "default": DEFAULT_CHARS,
                            "description": "Combien de caractères de texte rendre au plus."},
             "debut": {"type": "integer", "minimum": 0, "default": 0,
                       "description": "Où commencer dans le texte, pour lire la suite d'une longue page."},
@@ -470,55 +470,55 @@ INSTRUCTIONS = ("Lit une page web en direct : son texte, et surtout où elle mè
                 "changement de site). Pour vérifier une page plutôt que de se fier à un index de recherche.")
 
 
-# --- Arguments admis : le même bloc dans chaque serveur MCP du labo (un test le vérifie) ---
-# Gemini (2026-10-30) appelait un outil qui ne prend aucun paramètre avec des
-# arguments quand même : chaque premier appel tombait en -32602.
-# Comme le veut JSON Schema sans additionalProperties: false, une clé inconnue
-# est ignorée, et une valeur null vaut une clé absente (le défaut de la fonction
-# s'applique). Des arguments envoyés en texte JSON sont décodés ; tout autre
-# chose qu'un objet rend None, et l'appel -32602. Le journal garde les NOMS
-# écartés (ignores=), jamais les valeurs. Recopié tel quel dans les autres
-# serveurs MCP du labo : garder toutes les copies identiques.
-_appel = threading.local()
+# --- Accepted arguments: the same block in every MCP server of the lab (a test checks it) ---
+# Gemini (2026-10-30) called a tool that takes no parameter with arguments
+# anyway: every first call failed with -32602.
+# As JSON Schema has it without additionalProperties: false, an unknown key is
+# ignored, and a null value counts as a missing key (the function's default
+# applies). Arguments sent as JSON text are decoded; anything other than an
+# object yields None, and the call -32602. The log keeps the NAMES that were
+# dropped (ignores=), never the values. Copied as is into the lab's other MCP
+# servers: keep every copy identical.
+_call = threading.local()
 
 
-def note_appel(cle, valeur):
-    """Une note pour la ligne de la requête en cours ; sans ligne ouverte, une ligne à elle."""
-    valeur = "".join(c if c.isascii() and (c.isalnum() or c in "_-+.") else "?" for c in str(valeur))[:80]
-    notes = getattr(_appel, "notes", None)
+def note_call(key, value):
+    """A note for the current request's log line; with no line open, a line of its own."""
+    value = "".join(c if c.isascii() and (c.isalnum() or c in "_-+.") else "?" for c in str(value))[:80]
+    notes = getattr(_call, "notes", None)
     if notes is None:
-        print(f"arguments: {cle}={valeur}", file=sys.stderr, flush=True)
+        print(f"arguments: {key}={value}", file=sys.stderr, flush=True)
     else:
-        notes[cle] = valeur
+        notes[key] = value
 
 
-def arguments_admis(fn, args, renomme=None):
-    """Les arguments d'un tools/call, ramenés à ce que la fonction de l'outil accepte."""
+def accepted_arguments(fn, args, renames=None):
+    """The arguments of a tools/call, reduced to what the tool's function accepts."""
     if args is None or args == "":
         return {}
     if isinstance(args, str):
         try:
             args = json.loads(args)
         except ValueError:
-            note_appel("args", "texte")
+            note_call("args", "texte")
             return None
     if not isinstance(args, dict):
-        note_appel("args", type(args).__name__)
+        note_call("args", type(args).__name__)
         return None
-    connus = inspect.signature(fn).parameters
-    renomme = renomme or {}
-    ignores = sorted(k for k, v in args.items() if renomme.get(k, k) not in connus or v is None)
-    if ignores:
-        note_appel("ignores", "+".join(ignores))
-    return {renomme.get(k, k): v for k, v in args.items() if renomme.get(k, k) in connus and v is not None}
-# --- fin des arguments admis ---
+    known = inspect.signature(fn).parameters
+    renames = renames or {}
+    ignored = sorted(k for k, v in args.items() if renames.get(k, k) not in known or v is None)
+    if ignored:
+        note_call("ignores", "+".join(ignored))
+    return {renames.get(k, k): v for k, v in args.items() if renames.get(k, k) in known and v is not None}
+# --- end of accepted arguments ---
 
 
 # --- JSON-RPC ----------------------------------------------------------------
 
 
 def handle(msg):
-    """Un message JSON-RPC → sa réponse, ou None pour une notification."""
+    """One JSON-RPC message → its reply, or None for a notification."""
     if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0" or "method" not in msg:
         return {"jsonrpc": "2.0", "id": msg.get("id") if isinstance(msg, dict) else None,
                 "error": {"code": -32600, "message": "Invalid Request"}}
@@ -548,14 +548,14 @@ def handle(msg):
         tool = TOOLS.get(params.get("name"))
         if not tool:
             return err(-32602, f"Outil inconnu : {params.get('name')}")
-        args = arguments_admis(tool[0], params.get("arguments"))
+        args = accepted_arguments(tool[0], params.get("arguments"))
         if args is None:
             return err(-32602, "Arguments invalides : un objet JSON est attendu.")
         try:
             text, is_error = tool[0](**args), False
         except TypeError as e:
             return err(-32602, f"Arguments invalides : {e}")
-        except Refus as e:
+        except Refusal as e:
             text, is_error = str(e), True
         except ssl.SSLCertVerificationError as e:
             text, is_error = (f"Le certificat HTTPS du site n'est pas valide ({e.verify_message}) : "
@@ -563,73 +563,74 @@ def handle(msg):
         except ConnectionRefusedError:
             text, is_error = "Le site refuse la connexion.", True
         except (TimeoutError, socket.timeout):
-            text, is_error = f"Le site n'a pas répondu en {DELAI_S} secondes.", True
+            text, is_error = f"Le site n'a pas répondu en {TIMEOUT_S} secondes.", True
         except (OSError, HTTPException, ValueError, zlib.error, urllib.error.URLError) as e:
             print(f"web: {params.get('name')} failed: {e!r}", file=sys.stderr, flush=True)
-            raison = getattr(e, "reason", None) or getattr(e, "strerror", None) or type(e).__name__
-            text, is_error = f"Je n'arrive pas à lire cette page : {raison}.", True
+            reason = getattr(e, "reason", None) or getattr(e, "strerror", None) or type(e).__name__
+            text, is_error = f"Je n'arrive pas à lire cette page : {reason}.", True
         return ok({"content": [{"type": "text", "text": text}], "isError": is_error})
     return err(-32601, f"Méthode inconnue : {method}")
 
 
-# --- Qui parle : le même bloc dans chaque serveur (un test le vérifie) ---
-# La ligne de requête dit QUI appelle (l'appli Claude, Gemini, Home Assistant),
-# jamais avec un jeton ni un code : ua= le premier produit du User-Agent,
-# client= le nom donné au /register, retour= l'hôte de l'adresse de retour à
-# /authorize (claude.ai, googleusercontent.com…), grant= à /token, rpc= la
-# méthode JSON-RPC (et l'outil, pour tools/call), erreur= les codes JSON-RPC,
-# ou « outil » quand un outil rend isError. Les valeurs n'ont pas d'espace :
-# clé=valeur, que `| logfmt` lit dans Loki.
-def propre(s, n=40):
-    """Une valeur de journal : courte, sans espace ni caractère de contrôle (elle vient du client)."""
+# --- Who is calling: the same block in every server (a test checks it) ---
+# The request log line says WHO is calling (the Claude app, Gemini, Home
+# Assistant), never with a token or a code: ua= the first product of the
+# User-Agent, client= the name given at /register, retour= the host of the
+# redirect address at /authorize (claude.ai, googleusercontent.com…), grant= at
+# /token, rpc= the JSON-RPC method (and the tool, for tools/call), erreur= the
+# JSON-RPC codes, or "outil" when a tool returns isError. Values have no
+# spaces: key=value, which `| logfmt` reads in Loki. These keys and values
+# stay in French on purpose: Loki queries read them.
+def log_safe(s, n=40):
+    """A log value: short, without spaces or control characters (it comes from the client)."""
     return re.sub(r"[^\w.:/@#+()-]", "", re.sub(r"\s+", "_", str(s).strip()))[:n] or "?"
 
 
 def rpc(m):
     if not isinstance(m, dict):
         return "invalide"
-    methode = str(m.get("method") or "invalide")
-    if methode == "tools/call" and isinstance(m.get("params"), dict):
-        return f"{methode}:{m['params'].get('name')}"
-    return methode
+    method = str(m.get("method") or "invalide")
+    if method == "tools/call" and isinstance(m.get("params"), dict):
+        return f"{method}:{m['params'].get('name')}"
+    return method
 
 
-def qui_parle(chemin, requete, entetes, corps=None):
-    """Les notes de la ligne de requête, d'après les entêtes et, une fois lu, le corps."""
+def who_is_calling(path, query, headers, body=None):
+    """The notes for the request log line, from the headers and, once read, the body."""
     notes = {}
-    if chemin == "/healthz":
+    if path == "/healthz":
         return notes
-    ua = entetes.get("User-Agent")
-    notes["ua"] = propre(ua.split(" ")[0], 48) if ua else "aucun"
-    if chemin == "/authorize":
-        retour = dict(urllib.parse.parse_qsl(requete)).get("redirect_uri", "")
-        notes["retour"] = propre(urllib.parse.urlparse(retour).netloc or "aucun")
-    if not corps:
+    ua = headers.get("User-Agent")
+    notes["ua"] = log_safe(ua.split(" ")[0], 48) if ua else "aucun"
+    if path == "/authorize":
+        redirect = dict(urllib.parse.parse_qsl(query)).get("redirect_uri", "")
+        notes["retour"] = log_safe(urllib.parse.urlparse(redirect).netloc or "aucun")
+    if not body:
         return notes
-    if chemin == "/token":
-        notes["grant"] = propre(dict(urllib.parse.parse_qsl(corps.decode("utf-8", "replace"))).get("grant_type") or "aucun")
+    if path == "/token":
+        notes["grant"] = log_safe(dict(urllib.parse.parse_qsl(body.decode("utf-8", "replace"))).get("grant_type") or "aucun")
         return notes
     try:
-        d = json.loads(corps)
+        d = json.loads(body)
     except ValueError:
         return notes
-    if chemin == "/register" and isinstance(d, dict):
-        notes["client"] = propre(d.get("client_name") or "client")
-    if chemin == "/mcp":
+    if path == "/register" and isinstance(d, dict):
+        notes["client"] = log_safe(d.get("client_name") or "client")
+    if path == "/mcp":
         messages = d if isinstance(d, list) else [d]
-        notes["rpc"] = propre("+".join(rpc(m) for m in messages[:5]) + ("+etc" if len(messages) > 5 else ""), 80)
+        notes["rpc"] = log_safe("+".join(rpc(m) for m in messages[:5]) + ("+etc" if len(messages) > 5 else ""), 80)
     return notes
 
 
-def erreurs(reponses):
+def error_codes(responses):
     codes = []
-    for r in reponses:
+    for r in responses:
         if isinstance(r, dict) and "error" in r:
             codes.append(str(r["error"].get("code")))
         elif isinstance(r, dict) and isinstance(r.get("result"), dict) and r["result"].get("isError"):
             codes.append("outil")
     return ",".join(codes)
-# --- fin de qui parle ---
+# --- end of who is calling ---
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -647,16 +648,16 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def parse_request(self):
-        # Chaque requête repart à zéro : une connexion gardée ouverte en sert plusieurs.
+        # Each request starts fresh: a kept-alive connection serves several.
         ok = super().parse_request()
-        chemin, _, requete = self.path.partition("?")
-        self.notes = qui_parle(chemin, requete, self.headers) if ok else {}
+        path, _, query = self.path.partition("?")
+        self.notes = who_is_calling(path, query, self.headers) if ok else {}
         return ok
 
     def do_GET(self):
         if self.path == "/healthz":
             return self._send(200, b"ok\n", "text/plain")
-        # Pas de flux SSE côté serveur : la spécification demande 405 dans ce cas.
+        # No server-side SSE stream: the specification asks for 405 in that case.
         self._send(405 if self.path.startswith("/mcp") else 404)
 
     def do_DELETE(self):
@@ -668,22 +669,22 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         if length > MAX_BODY:
             return self._send(413)
-        corps = self.rfile.read(length)
-        self.notes = qui_parle("/mcp", "", self.headers, corps)
-        _appel.notes = self.notes
+        body = self.rfile.read(length)
+        self.notes = who_is_calling("/mcp", "", self.headers, body)
+        _call.notes = self.notes
         try:
-            payload = json.loads(corps or b"null")
+            payload = json.loads(body or b"null")
         except ValueError:
             return self._send(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
         replies = [r for r in map(handle, payload if isinstance(payload, list) else [payload]) if r is not None]
-        if erreurs(replies):
-            self.notes["erreur"] = erreurs(replies)
+        if error_codes(replies):
+            self.notes["erreur"] = error_codes(replies)
         if isinstance(payload, list):
             return self._send(200, replies) if replies else self._send(202)
         self._send(200, replies[0]) if replies else self._send(202)
 
     def log_message(self, fmt, *args):
-        # Une ligne par requête, sans l'adresse du client ni la page demandée.
+        # One line per request, without the client's address or the requested page.
         notes = " ".join(f"{k}={v}" for k, v in getattr(self, "notes", {}).items())
         print(f"web: {self.command} {self.path.split("?")[0]} {args[1] if len(args) > 1 else ''} {notes}".rstrip(),
               file=sys.stderr, flush=True)

@@ -1,6 +1,6 @@
-# Les serveurs en local : docker compose up
-# Puis http://localhost:8081/mcp (hockey), :8082 (météo), :8083 (articles), :8084 (web).
-# web n'écoute que sur 127.0.0.1 : il va chercher n'importe quelle page.
+# The servers locally: docker compose up
+# Then http://localhost:8081/mcp (hockey), :8082 (meteo), :8083 (articles), :8084 (web).
+# web only listens on 127.0.0.1: it fetches any page.
 services:
   hockey:
     image: python:3.14.8-alpine3.24
@@ -22,7 +22,7 @@ services:
     command: ["python3", "-I", "/app/server.py"]
     volumes: ["./articles:/app:ro"]
     environment:
-      # Un Ollama sur l'hôte, avec bge-m3 ; sans lui, recherche par mots.
+      # An Ollama on the host, with bge-m3; without it, search by words.
       ARTICLES_EMBED: ${ARTICLES_EMBED:-http://host.docker.internal:11434/api/embed}
     extra_hosts: ["host.docker.internal:host-gateway"]
     ports: ["8083:8080"]

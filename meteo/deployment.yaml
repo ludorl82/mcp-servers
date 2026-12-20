@@ -27,8 +27,8 @@ spec:
               value: "8080"
             - name: PYTHONUNBUFFERED
               value: "1"
-            # Le lieu par défaut, facultatif : un Secret créé à part, pour que le
-            # lieu ne soit pas dans git. Sans lui, chaque appel nomme un lieu.
+            # The default place, optional: a Secret created separately, so that
+            # the place is not in git. Without it, every call names a place.
             - name: METEO_LIEU
               valueFrom: { secretKeyRef: { name: meteo-mcp-lieu, key: lieu, optional: true } }
           ports:
